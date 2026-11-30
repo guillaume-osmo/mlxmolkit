@@ -18,7 +18,12 @@ from mlxmolkit.mmff_params import MMFFParams
 MDYNE_A_TO_KCAL = 143.9325
 DEG_TO_RAD = np.pi / 180.0
 RAD_TO_DEG = 180.0 / np.pi
-ANGLE_BEND_CONST = 0.043844
+# Angle-bend / out-of-plane prefactor and cubic-bend constant exactly as RDKit
+# (2026.09.2, ForceField/MMFF/AngleBend.cpp): c2 = MDYNE_A_TO_KCAL_MOL *
+# DEG2RAD^2 and cb = -0.006981317. The rounded 0.043844 / -0.007 used before
+# put a ~1e-3 kcal/mol conformer-dependent error into the angle term.
+ANGLE_BEND_CONST = 143.9325 * (3.14159265358979323846 / 180.0) ** 2
+ANGLE_BEND_CUBIC = -0.006981317
 STRETCH_BEND_CONST = 2.51210
 ELE_CONST = 332.0716
 ELE_DAMP = 0.05
@@ -189,7 +194,7 @@ def mmff_energy_grad(
             dE_dtheta = -MDYNE_A_TO_KCAL * ka * np.sin(theta)
         else:
             d_theta = theta - theta0
-            cb = -0.007
+            cb = ANGLE_BEND_CUBIC
             e = ANGLE_BEND_CONST * ka / 2.0 * (d_theta * RAD_TO_DEG) ** 2 * (1.0 + cb * d_theta * RAD_TO_DEG)
             dE_dtheta = ANGLE_BEND_CONST * ka * d_theta * RAD_TO_DEG * (
                 1.0 + 1.5 * cb * d_theta * RAD_TO_DEG
