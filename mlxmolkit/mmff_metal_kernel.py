@@ -32,8 +32,9 @@ from mlxmolkit.mmff_params import MMFFParams
 _MMFF_KERNEL_SOURCE = """
 const float MDYNE = 143.9325f;
 const float CS = -2.0f;
-const float CB = -0.007f;
-const float ABC = 0.043844f;
+// RDKit 2026.09.2 AngleBend.cpp: cb = -0.006981317, c2 = 143.9325 * DEG2RAD^2.
+const float CB = -0.006981317f;
+const float ABC = 0.0438443468f;
 const float SBC = 2.51210f;
 const float ELC = 332.0716f;
 const float ELD = 0.05f;
@@ -112,9 +113,17 @@ for (uint a = 0; a < na; a++) {
     float theta = acos(ct);
     float st = sin(theta);
     st = max(st, KEPS);
-    float dt = (theta - theta0) * R2D;
-    E += ABC * ka * 0.5f * dt * dt * (1.0f + CB * dt);
-    float dE = ABC * ka * dt * (1.0f + 1.5f * CB * dt) * R2D;
+    float dE;
+    if (theta0 < 0.0f) {
+        // Linear centre (theta0 packed as -1): E = MDYNE*ka*(1+cos),
+        // dE/dtheta = -MDYNE*ka*sin; `st` cancels in the force below.
+        E += MDYNE * ka * (1.0f + ct);
+        dE = -MDYNE * ka * st;
+    } else {
+        float dt = (theta - theta0) * R2D;
+        E += ABC * ka * 0.5f * dt * dt * (1.0f + CB * dt);
+        dE = ABC * ka * dt * (1.0f + 1.5f * CB * dt) * R2D;
+    }
     float3 gi = dE * (ct * v1 / r1 - v2 / r2) / (r1 * st);
     float3 gk = dE * (ct * v2 / r2 - v1 / r1) / (r2 * st);
     AG(ai, gi);
@@ -274,8 +283,9 @@ energy_out[cid] = E;
 _MMFF_MEGA_KERNEL_SOURCE = """
 const float MDYNE = 143.9325f;
 const float CS = -2.0f;
-const float CB = -0.007f;
-const float ABC = 0.043844f;
+// RDKit 2026.09.2 AngleBend.cpp: cb = -0.006981317, c2 = 143.9325 * DEG2RAD^2.
+const float CB = -0.006981317f;
+const float ABC = 0.0438443468f;
 const float SBC = 2.51210f;
 const float ELC = 332.0716f;
 const float ELD = 0.05f;
@@ -357,9 +367,17 @@ for (uint a = 0u; a < na; a++) {
     float theta = acos(ct);
     float st = sin(theta);
     st = max(st, KEPS);
-    float dt = (theta - theta0) * R2D;
-    E += ABC * ka * 0.5f * dt * dt * (1.0f + CB * dt);
-    float dE = ABC * ka * dt * (1.0f + 1.5f * CB * dt) * R2D;
+    float dE;
+    if (theta0 < 0.0f) {
+        // Linear centre (theta0 packed as -1): E = MDYNE*ka*(1+cos),
+        // dE/dtheta = -MDYNE*ka*sin; `st` cancels in the force below.
+        E += MDYNE * ka * (1.0f + ct);
+        dE = -MDYNE * ka * st;
+    } else {
+        float dt = (theta - theta0) * R2D;
+        E += ABC * ka * 0.5f * dt * dt * (1.0f + CB * dt);
+        dE = ABC * ka * dt * (1.0f + 1.5f * CB * dt) * R2D;
+    }
     float3 gi = dE * (ct * v1 / r1 - v2 / r2) / (r1 * st);
     float3 gk = dE * (ct * v2 / r2 - v1 / r1) / (r2 * st);
     AG(ai, gi);
@@ -509,6 +527,17 @@ energy_out[cid] = E;
 # ---------------------------------------------------------------------------
 
 
+def _packed_angle_theta0(p) -> np.ndarray:
+    """Equilibrium angles in radians, with -1 marking a linear centre.
+
+    The kernels read theta0 < 0 as "use RDKit's linear angle form", which has
+    no theta0, so the flag needs no extra buffer.
+    """
+    theta0 = (p.angle_theta0 * (np.pi / 180.0)).astype(np.float32)
+    lin = np.asarray(p.angle_is_linear).astype(bool)
+    return np.where(lin, np.float32(-1.0), theta0).astype(np.float32)
+
+
 def pack_params_for_metal(
     p: MMFFParams,
 ) -> tuple[mx.array, mx.array, mx.array]:
@@ -539,7 +568,7 @@ def pack_params_for_metal(
 
     param_arrays = [
         p.bond_kb, p.bond_r0,
-        p.angle_ka, p.angle_theta0 * deg_to_rad,
+        p.angle_ka, _packed_angle_theta0(p),
         p.strbend_kba_ijk, p.strbend_kba_kji,
         p.strbend_r0_ij, p.strbend_r0_kj,
         p.strbend_theta0 * deg_to_rad,
@@ -652,7 +681,7 @@ def pack_multi_mol_for_metal(
         ele_scale = np.where(ele_is14 > 0.5, 0.75, 1.0).astype(np.float32)
         param_arrays = [
             p.bond_kb, p.bond_r0,
-            p.angle_ka, p.angle_theta0 * deg_to_rad,
+            p.angle_ka, _packed_angle_theta0(p),
             p.strbend_kba_ijk, p.strbend_kba_kji,
             p.strbend_r0_ij, p.strbend_r0_kj,
             p.strbend_theta0 * deg_to_rad,
@@ -799,8 +828,9 @@ def mmff_energy_grad_metal(
 _MMFF_OPT_KERNEL_SOURCE = """
 const float MDYNE = 143.9325f;
 const float CS = -2.0f;
-const float CB = -0.007f;
-const float ABC = 0.043844f;
+// RDKit 2026.09.2 AngleBend.cpp: cb = -0.006981317, c2 = 143.9325 * DEG2RAD^2.
+const float CB = -0.006981317f;
+const float ABC = 0.0438443468f;
 const float SBC = 2.51210f;
 const float ELC = 332.0716f;
 const float ELD = 0.05f;
@@ -900,9 +930,17 @@ for (uint iter = 0u; iter < max_it; iter++) {
         float theta = acos(ct);
         float st = sin(theta);
         st = max(st, KEPS);
-        float dt = (theta - theta0) * R2D;
-        E += ABC * ka * 0.5f * dt * dt * (1.0f + CB * dt);
-        float dE = ABC * ka * dt * (1.0f + 1.5f * CB * dt) * R2D;
+        float dE;
+        if (theta0 < 0.0f) {
+            // Linear centre (theta0 packed as -1): E = MDYNE*ka*(1+cos),
+            // dE/dtheta = -MDYNE*ka*sin; `st` cancels in the force below.
+            E += MDYNE * ka * (1.0f + ct);
+            dE = -MDYNE * ka * st;
+        } else {
+            float dt = (theta - theta0) * R2D;
+            E += ABC * ka * 0.5f * dt * dt * (1.0f + CB * dt);
+            dE = ABC * ka * dt * (1.0f + 1.5f * CB * dt) * R2D;
+        }
         float3 gi = dE * (ct * v1 / r1 - v2 / r2) / (r1 * st);
         float3 gk = dE * (ct * v2 / r2 - v1 / r1) / (r2 * st);
         AG(ai, gi);

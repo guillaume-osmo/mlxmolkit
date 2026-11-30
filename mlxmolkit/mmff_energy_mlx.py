@@ -23,7 +23,12 @@ from mlxmolkit.mmff_params import MMFFParams
 MDYNE_A_TO_KCAL = 143.9325
 DEG_TO_RAD = mx.array(3.14159265358979323846 / 180.0, dtype=mx.float32)
 RAD_TO_DEG = mx.array(180.0 / 3.14159265358979323846, dtype=mx.float32)
-ANGLE_BEND_CONST = 0.043844
+# Angle-bend / out-of-plane prefactor and cubic-bend constant exactly as RDKit
+# (2026.09.2, ForceField/MMFF/AngleBend.cpp): c2 = MDYNE_A_TO_KCAL_MOL *
+# DEG2RAD^2 and cb = -0.006981317. The rounded 0.043844 / -0.007 used before
+# put a ~1e-3 kcal/mol conformer-dependent error into the angle term.
+ANGLE_BEND_CONST = 143.9325 * (3.14159265358979323846 / 180.0) ** 2
+ANGLE_BEND_CUBIC = -0.006981317
 STRETCH_BEND_CONST = 2.51210
 ELE_CONST = 332.0716
 ELE_DAMP = 0.05
@@ -47,6 +52,7 @@ class MMFFParamsMLX:
     angle_idx3: mx.array
     angle_ka: mx.array
     angle_theta0_rad: mx.array
+    angle_is_linear: mx.array  # float32 0/1; 1 = RDKit's linear angle form
 
     strbend_idx1: mx.array
     strbend_idx2: mx.array
@@ -100,6 +106,7 @@ def params_to_mlx(p: MMFFParams) -> MMFFParamsMLX:
         angle_idx3=mx.array(p.angle_idx3),
         angle_ka=mx.array(p.angle_ka, dtype=f),
         angle_theta0_rad=mx.array(p.angle_theta0, dtype=f) * DEG_TO_RAD,
+        angle_is_linear=mx.array(p.angle_is_linear, dtype=f),
         strbend_idx1=mx.array(p.strbend_idx1),
         strbend_idx2=mx.array(p.strbend_idx2),
         strbend_idx3=mx.array(p.strbend_idx3),
@@ -141,24 +148,33 @@ def _norm(v: mx.array) -> mx.array:
     return mx.sqrt(mx.sum(v * v, axis=-1) + EPS)
 
 
-def mmff_energy_batch(params: MMFFParamsMLX, positions: mx.array) -> mx.array:
+def mmff_term_energies(params: MMFFParamsMLX, positions: mx.array) -> list[tuple[str, mx.array]]:
     """
-    Compute MMFF94 total energy for a batch of conformers.
+    Per-term MMFF94 energies, before any summation.
+
+    This is the single place the MMFF functional forms live. Both the
+    one-topology path (``mmff_energy_batch``) and the cross-molecule path
+    (``mmff_energy_packed.mmff_energy_packed``) reduce what this returns, so the
+    two cannot drift apart.
 
     Args:
-        params: MMFFParamsMLX (shared topology, on GPU).
-        positions: (C, N, 3) float32 atom positions.
+        params: MMFFParamsMLX. Index arrays address the atom axis of ``positions``.
+        positions: (..., N, 3) float32 atom positions.
 
     Returns:
-        (C,) float32 per-conformer energies.
+        List of ``(family, e)`` with ``e`` of shape (..., T_family), one entry per
+        non-empty term family, ``family`` in
+        {"bond", "angle", "strbend", "oop", "torsion", "vdw", "ele"}.
     """
-    C = positions.shape[0]
-    energies = mx.zeros((C,), dtype=mx.float32)
+    out: list[tuple[str, mx.array]] = []
+
+    def at(idx: mx.array) -> mx.array:
+        return mx.take(positions, idx, axis=-2)
 
     # --- 1. Bond stretch ---
     if params.bond_idx1.size > 0:
-        p1 = positions[:, params.bond_idx1]
-        p2 = positions[:, params.bond_idx2]
+        p1 = at(params.bond_idx1)
+        p2 = at(params.bond_idx2)
         d = p1 - p2
         r = _norm(d)
         dr = r - params.bond_r0
@@ -166,30 +182,34 @@ def mmff_energy_batch(params: MMFFParamsMLX, positions: mx.array) -> mx.array:
         e_bond = MDYNE_A_TO_KCAL * params.bond_kb * 0.5 * dr * dr * (
             1.0 + cs * dr + (7.0 / 12.0) * cs * cs * dr * dr
         )
-        energies = energies + mx.sum(e_bond, axis=1)
+        out.append(("bond", e_bond))
 
     # --- 2. Angle bend ---
     if params.angle_idx1.size > 0:
-        v1 = positions[:, params.angle_idx1] - positions[:, params.angle_idx2]
-        v2 = positions[:, params.angle_idx3] - positions[:, params.angle_idx2]
+        v1 = at(params.angle_idx1) - at(params.angle_idx2)
+        v2 = at(params.angle_idx3) - at(params.angle_idx2)
         r1 = _norm(v1)
         r2 = _norm(v2)
-        cos_theta = mx.clip(
-            mx.sum(v1 * v2, axis=-1) / (r1 * r2), -1.0 + 1e-7, 1.0 - 1e-7
-        )
+        cos_raw = mx.sum(v1 * v2, axis=-1) / (r1 * r2)
+        cos_theta = mx.clip(cos_raw, -1.0 + 1e-7, 1.0 - 1e-7)
         theta = mx.arccos(cos_theta)
         dt = theta - params.angle_theta0_rad
         dt_deg = dt * RAD_TO_DEG
-        cb = -0.007
-        e_angle = ANGLE_BEND_CONST * params.angle_ka * 0.5 * dt_deg * dt_deg * (
+        cb = ANGLE_BEND_CUBIC
+        e_bent = ANGLE_BEND_CONST * params.angle_ka * 0.5 * dt_deg * dt_deg * (
             1.0 + cb * dt_deg
         )
-        energies = energies + mx.sum(e_angle, axis=1)
+        # Linear centres (RDKit AngleBend.cpp): E = 143.9325 * ka * (1 + cos).
+        e_linear = MDYNE_A_TO_KCAL * params.angle_ka * (
+            1.0 + mx.clip(cos_raw, -1.0, 1.0)
+        )
+        e_angle = mx.where(params.angle_is_linear > 0.5, e_linear, e_bent)
+        out.append(("angle", e_angle))
 
     # --- 3. Stretch-bend ---
     if params.strbend_idx1.size > 0:
-        vij = positions[:, params.strbend_idx1] - positions[:, params.strbend_idx2]
-        vkj = positions[:, params.strbend_idx3] - positions[:, params.strbend_idx2]
+        vij = at(params.strbend_idx1) - at(params.strbend_idx2)
+        vkj = at(params.strbend_idx3) - at(params.strbend_idx2)
         rij = _norm(vij)
         rkj = _norm(vkj)
         cos_th = mx.clip(
@@ -202,26 +222,26 @@ def mmff_energy_batch(params: MMFFParamsMLX, positions: mx.array) -> mx.array:
         e_sb = STRETCH_BEND_CONST * (
             params.strbend_kba_ijk * dr_ij + params.strbend_kba_kji * dr_kj
         ) * dtheta_deg
-        energies = energies + mx.sum(e_sb, axis=1)
+        out.append(("strbend", e_sb))
 
     # --- 4. Out-of-plane bending ---
     if params.oop_idx1.size > 0:
-        u = positions[:, params.oop_idx1] - positions[:, params.oop_idx2]
-        v = positions[:, params.oop_idx3] - positions[:, params.oop_idx2]
-        w = positions[:, params.oop_idx4] - positions[:, params.oop_idx2]
+        u = at(params.oop_idx1) - at(params.oop_idx2)
+        v = at(params.oop_idx3) - at(params.oop_idx2)
+        w = at(params.oop_idx4) - at(params.oop_idx2)
         n_vec = _cross(u, v)
         A = _norm(n_vec)
         B = _norm(w)
         sin_chi = mx.clip(mx.sum(n_vec * w, axis=-1) / (A * B), -1.0, 1.0)
         chi_deg = mx.arcsin(sin_chi) * RAD_TO_DEG
         e_oop = ANGLE_BEND_CONST * params.oop_koop * 0.5 * chi_deg * chi_deg
-        energies = energies + mx.sum(e_oop, axis=1)
+        out.append(("oop", e_oop))
 
     # --- 5. Torsion ---
     if params.torsion_idx1.size > 0:
-        b1 = positions[:, params.torsion_idx2] - positions[:, params.torsion_idx1]
-        b2 = positions[:, params.torsion_idx3] - positions[:, params.torsion_idx2]
-        b3 = positions[:, params.torsion_idx4] - positions[:, params.torsion_idx3]
+        b1 = at(params.torsion_idx2) - at(params.torsion_idx1)
+        b2 = at(params.torsion_idx3) - at(params.torsion_idx2)
+        b3 = at(params.torsion_idx4) - at(params.torsion_idx3)
         c1 = _cross(b1, b2)
         c2 = _cross(b2, b3)
         b2n = _norm(b2)
@@ -235,26 +255,44 @@ def mmff_energy_batch(params: MMFFParamsMLX, positions: mx.array) -> mx.array:
             + params.torsion_V2 * (1.0 - mx.cos(2.0 * omega))
             + params.torsion_V3 * (1.0 + mx.cos(3.0 * omega))
         )
-        energies = energies + mx.sum(e_tor, axis=1)
+        out.append(("torsion", e_tor))
 
     # --- 6. Van der Waals (Buffered 14-7) ---
     if params.vdw_idx1.size > 0:
-        d_vdw = positions[:, params.vdw_idx1] - positions[:, params.vdw_idx2]
+        d_vdw = at(params.vdw_idx1) - at(params.vdw_idx2)
         r_vdw = _norm(d_vdw)
         rho = r_vdw / params.vdw_R_star
         rho7 = rho ** 7
         t1 = 1.07 / (rho + 0.07)
         t2 = 1.12 / (rho7 + 0.12) - 2.0
         e_vdw = params.vdw_eps * t1 ** 7 * t2
-        energies = energies + mx.sum(e_vdw, axis=1)
+        out.append(("vdw", e_vdw))
 
     # --- 7. Electrostatic (constant dielectric) ---
     if params.ele_idx1.size > 0:
-        d_ele = positions[:, params.ele_idx1] - positions[:, params.ele_idx2]
+        d_ele = at(params.ele_idx1) - at(params.ele_idx2)
         r_ele = _norm(d_ele)
         e_ele = params.ele_scale * ELE_CONST * params.ele_charge_term / (r_ele + ELE_DAMP)
-        energies = energies + mx.sum(e_ele, axis=1)
+        out.append(("ele", e_ele))
 
+    return out
+
+
+def mmff_energy_batch(params: MMFFParamsMLX, positions: mx.array) -> mx.array:
+    """
+    Compute MMFF94 total energy for a batch of conformers.
+
+    Args:
+        params: MMFFParamsMLX (shared topology, on GPU).
+        positions: (C, N, 3) float32 atom positions.
+
+    Returns:
+        (C,) float32 per-conformer energies.
+    """
+    C = positions.shape[0]
+    energies = mx.zeros((C,), dtype=mx.float32)
+    for _, e in mmff_term_energies(params, positions):
+        energies = energies + mx.sum(e, axis=1)
     return energies
 
 

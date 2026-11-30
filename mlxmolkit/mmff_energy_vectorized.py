@@ -19,7 +19,12 @@ from mlxmolkit.mmff_params import MMFFParams
 MDYNE_A_TO_KCAL = 143.9325
 DEG_TO_RAD = np.pi / 180.0
 RAD_TO_DEG = 180.0 / np.pi
-ANGLE_BEND_CONST = 0.043844
+# Angle-bend / out-of-plane prefactor and cubic-bend constant exactly as RDKit
+# (2026.09.2, ForceField/MMFF/AngleBend.cpp): c2 = MDYNE_A_TO_KCAL_MOL *
+# DEG2RAD^2 and cb = -0.006981317. The rounded 0.043844 / -0.007 used before
+# put a ~1e-3 kcal/mol conformer-dependent error into the angle term.
+ANGLE_BEND_CONST = 143.9325 * (3.14159265358979323846 / 180.0) ** 2
+ANGLE_BEND_CUBIC = -0.006981317
 STRETCH_BEND_CONST = 2.51210
 ELE_CONST = 332.0716
 ELE_DAMP = 0.05
@@ -97,13 +102,20 @@ def mmff_energy_grad_batch(
         dt_dv2 = (cos_theta[..., None] * v2 / r2[..., None] - v1 / r1[..., None]) / (r2[..., None] * sin_theta[..., None])
 
         d_theta = theta - theta0[None, :]
-        cb = -0.007
+        cb = ANGLE_BEND_CUBIC
         e_angle = ANGLE_BEND_CONST * ka / 2.0 * (d_theta * RAD_TO_DEG) ** 2 * (
             1.0 + cb * d_theta * RAD_TO_DEG
         )
         dE_dtheta = ANGLE_BEND_CONST * ka * d_theta * RAD_TO_DEG * (
             1.0 + 1.5 * cb * d_theta * RAD_TO_DEG
         ) * RAD_TO_DEG
+        # Linear centres (RDKit AngleBend.cpp): E = 143.9325 * ka * (1 + cos).
+        # sin_theta is the clipped value the dtheta/dx factors divide by, so the
+        # product stays finite at exactly 180 degrees.
+        lin = np.asarray(params.angle_is_linear).astype(bool)[None, :]
+        if lin.any():
+            e_angle = np.where(lin, MDYNE_A_TO_KCAL * ka * (1.0 + cos_theta), e_angle)
+            dE_dtheta = np.where(lin, -MDYNE_A_TO_KCAL * ka * sin_theta, dE_dtheta)
         energies += e_angle.sum(axis=1)
 
         gi = dE_dtheta[..., None] * dt_dv1
