@@ -154,5 +154,6 @@ dispersion corrections.
 The water tests hold a rigid three-site molecule through thermostatted and
 free rotation, and compare a TIP3P box with OpenMM: energy, forces, a short
 deterministic trajectory and the constrained geometry. Coordinates are
-stored in single precision, so a free rigid rotor conserves kinetic energy
-to about 0.1 % over three turns where double precision reaches 0.001 %.
+stored in single precision, but the integrator solves each constraint
+cluster relative to its first atom, so a free rigid rotor conserves kinetic
+energy to about 0.01 % over three turns wherever it sits in the box.

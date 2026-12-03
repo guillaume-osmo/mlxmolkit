@@ -64,11 +64,11 @@ def test_thermostatted_water_keeps_its_geometry():
 
 def test_free_rigid_rotor_conserves_kinetic_energy_and_angular_momentum():
     # No forces, no thermostat: a spinning water keeps its kinetic energy and angular
-    # momentum. The solver works in single precision, which bounds the agreement: the
-    # same scheme in double precision conserves both to 1e-5 over this run. The molecule
-    # sits near the origin, where coordinates are resolved most finely.
+    # momentum. The molecule sits 2 nm from the origin on every axis, where absolute
+    # single-precision coordinates resolve only 2.4e-7 nm: the integrator works relative
+    # to each cluster, so the result does not depend on where the molecule is.
     dyn = _dynamics(MASSES, PAIRS, dt_ps=0.002, temperature=0.0, friction=0.0)
-    x0 = _water_positions((0.1, 0.1, 0.1))
+    x0 = _water_positions((2.0, 2.0, 2.0))
     masses = np.asarray(MASSES)
     centre = (masses[:, None] * x0).sum(0) / masses.sum()
     omega = np.array([3.0, -5.0, 8.0])  # rad/ps, about an arbitrary axis: three turns in 2 ps
@@ -85,9 +85,9 @@ def test_free_rigid_rotor_conserves_kinetic_energy_and_angular_momentum():
     trajectory = run_nvt(dyn, x0[None], v0[None], [5, 5, 5], steps=1000, sample_every=250)
     final = trajectory.final_state
     k1, l1, c1 = invariants(final.positions[0], final.velocities[0])
-    assert k1 == pytest.approx(k0, rel=5e-3)
-    np.testing.assert_allclose(l1, l0, rtol=0, atol=5e-3 * np.linalg.norm(l0))
-    np.testing.assert_allclose(c1, c0, atol=5e-4)  # the centre of mass stays put
+    assert k1 == pytest.approx(k0, rel=5e-4)
+    np.testing.assert_allclose(l1, l0, rtol=0, atol=5e-4 * np.linalg.norm(l0))
+    np.testing.assert_allclose(c1, c0, atol=5e-5)  # the centre of mass stays put
     lengths = _distances(trajectory.positions, PAIRS)
     np.testing.assert_allclose(lengths, np.broadcast_to([OH, OH, HH], lengths.shape), atol=3e-7)
     # The hydrogens have moved by more than a bond length, so the geometry was held dynamically.

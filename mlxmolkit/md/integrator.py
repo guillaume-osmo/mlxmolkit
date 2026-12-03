@@ -2,8 +2,9 @@
 
 Per step (OpenMM's LangevinMiddleIntegrator):
   v += dt F/m;  x' = x + dt/2 v;  v = a v + sqrt(1 - a^2) sqrt(kT/m) R;  x'' = x' + dt/2 v;
-  SHAKE(x'' | reference x);  v = (x''_constrained - x) / dt
-Constraints are solved per cluster, one GPU thread per cluster, iterated SHAKE. A cluster is a
+  SHAKE(x'' | reference x);  v += (x''_constrained - x'') / dt
+The whole update runs in one kernel, one GPU thread per constraint cluster or free atom, with
+iterated SHAKE and RATTLE in coordinates relative to the cluster's first atom. A cluster is a
 heavy atom and its hydrogens (X-H bonds), or a rigid three-site water: the two O-H bonds plus
 the H-H distance.
 The neighbour list is rebuilt every `nlist_every` steps on the GPU (all pairs within
@@ -149,6 +150,111 @@ _rattle_k = mx.fast.metal_kernel(name="md_rattle_velocities",
                                  input_names=["x", "v", "inv_m", "cl_center", "cl_n", "cl_h", "cl_hh", "meta"],
                                  output_names=["vout"], source=_RATTLE_V_SRC)
 
+_RATTLE_LOCAL = """
+    for (uint it = 0; it < ITERS && n > 0; it++) {
+        for (int k = 1; k <= n; k++) {
+            float3 s = P[k] - P[0];
+            float g = dot(s, V[k] - V[0]) / (dot(s, s) * (im[0] + im[k]));
+            V[k] -= g * im[k] * s;
+            V[0] += g * im[0] * s;
+        }
+        if (hh2 > 0.0f) {
+            float3 s = P[2] - P[1];
+            float g = dot(s, V[2] - V[1]) / (dot(s, s) * (im[1] + im[2]));
+            V[2] -= g * im[2] * s;
+            V[1] += g * im[1] * s;
+        }
+    }
+"""
+
+# One thread per constraint cluster or free atom: the whole LangevinMiddle update of its atoms.
+_ADVANCE_SRC = """
+    uint gid = thread_position_in_grid.x;
+    uint U = meta[0], B = meta[1], N = meta[2], ITERS = meta[3];
+    if (gid >= U * B) return;
+    uint b = gid / U;
+    uint u = gid - b * U;
+    uint off = b * N;
+    float dt = cst[0], damp = cst[1], kick = cst[2];
+    int n = un[u];
+    int at[5];
+    at[0] = uc[u];
+    for (int k = 0; k < n; k++) at[k + 1] = uh[4 * u + k];
+    float hh2 = uhh[u] * uhh[u];  // 0 unless the two partners are constrained to each other
+    float3 R[5]; float3 P[5]; float3 V[5]; float3 C[5]; float im[5];
+    // Work relative to the first atom: nearby coordinates subtract exactly, and the cluster is
+    // then resolved a few hundred times more finely than absolute single-precision positions.
+    uint a0 = off + at[0];
+    float3 origin = float3(x[3 * a0], x[3 * a0 + 1], x[3 * a0 + 2]);
+    for (int k = 0; k <= n; k++) {
+        uint a = off + at[k];
+        im[k] = inv_m[at[k]];
+        R[k] = float3(x[3 * a], x[3 * a + 1], x[3 * a + 2]) - origin;
+        V[k] = float3(v[3 * a], v[3 * a + 1], v[3 * a + 2]) + dt * im[k] * float3(f[3 * a], f[3 * a + 1], f[3 * a + 2]);
+        C[k] = float3(0.0f);
+    }
+    // Stored positions satisfy the constraints only to their rounding. Restore the exact
+    // geometry first, without touching the velocities, so that this rounding is not
+    // corrected later as if it were motion.
+    for (uint it = 0; it < 3 && n > 0; it++) {
+        for (int k = 1; k <= n; k++) {
+            float3 s = R[k] - R[0];
+            float g = (ud[4 * u + k - 1] * ud[4 * u + k - 1] - dot(s, s)) / (2.0f * dot(s, s) * (im[0] + im[k]));
+            R[k] += g * im[k] * s;
+            R[0] -= g * im[0] * s;
+        }
+        if (hh2 > 0.0f) {
+            float3 s = R[2] - R[1];
+            float g = (hh2 - dot(s, s)) / (2.0f * dot(s, s) * (im[1] + im[2]));
+            R[2] += g * im[2] * s;
+            R[1] -= g * im[1] * s;
+        }
+    }
+    for (int k = 0; k <= n; k++) P[k] = R[k];
+""" + _RATTLE_LOCAL + """
+    for (int k = 0; k <= n; k++) {
+        uint a = off + at[k];
+        P[k] += 0.5f * dt * V[k];
+        V[k] = damp * V[k] + kick * skm[at[k]] * float3(noise[3 * a], noise[3 * a + 1], noise[3 * a + 2]);
+    }
+    // thermostat noise along a constraint must not survive the step
+""" + _RATTLE_LOCAL + """
+    for (int k = 0; k <= n; k++) P[k] += 0.5f * dt * V[k];
+    // SHAKE against the directions of the starting geometry; C accumulates each atom's correction
+    for (uint it = 0; it < ITERS && n > 0; it++) {
+        for (int k = 1; k <= n; k++) {
+            float3 s = P[k] - P[0];
+            float3 so = R[k] - R[0];
+            float diff = ud[4 * u + k - 1] * ud[4 * u + k - 1] - dot(s, s);
+            float g = diff / (2.0f * dot(s, so) * (im[0] + im[k]));
+            P[k] += g * im[k] * so; C[k] += g * im[k] * so;
+            P[0] -= g * im[0] * so; C[0] -= g * im[0] * so;
+        }
+        if (hh2 > 0.0f) {
+            float3 s = P[2] - P[1];
+            float3 so = R[2] - R[1];
+            float diff = hh2 - dot(s, s);
+            float g = diff / (2.0f * dot(s, so) * (im[1] + im[2]));
+            P[2] += g * im[2] * so; C[2] += g * im[2] * so;
+            P[1] -= g * im[1] * so; C[1] -= g * im[1] * so;
+        }
+    }
+    // carry the post-noise velocity plus the constraint correction, then remove what is left
+    // along the constraints at the new geometry
+    for (int k = 0; k <= n; k++) V[k] += C[k] / dt;
+""" + _RATTLE_LOCAL + """
+    for (int k = 0; k <= n; k++) {
+        uint a = off + at[k];
+        float3 q = origin + P[k];
+        xout[3 * a] = q.x; xout[3 * a + 1] = q.y; xout[3 * a + 2] = q.z;
+        vout[3 * a] = V[k].x; vout[3 * a + 1] = V[k].y; vout[3 * a + 2] = V[k].z;
+    }
+"""
+_advance_k = mx.fast.metal_kernel(
+    name="md_langevin_middle",
+    input_names=["x", "v", "f", "noise", "inv_m", "skm", "uc", "un", "uh", "ud", "uhh", "cst", "meta"],
+    output_names=["xout", "vout"], source=_ADVANCE_SRC)
+
 
 class Dynamics:
     def __init__(self, t: ff.Topology, d, B: int, dt_ps: float = 0.004, temperature: float = 298.0, friction: float = 1.0,
@@ -229,6 +335,18 @@ class Dynamics:
         cmask[cen] = True
         cmask[cl_h[cl_h >= 0]] = True
         self.cmask = mx.array(cmask)[None, :, None]
+        # integration units: every constraint cluster, then every atom outside one
+        free = np.flatnonzero(~cmask).astype(np.int32)
+        n_free = len(free)
+        self.units = (
+            mx.array(np.concatenate([cen, free]).astype(np.int32)),
+            mx.array(np.concatenate([[len(clusters[int(a)]) for a in cen], np.zeros(n_free)]).astype(np.int32)),
+            mx.array(np.concatenate([cl_h, np.full((n_free, 4), -1, np.int32)]).reshape(-1).astype(np.int32)),
+            mx.array(np.concatenate([cl_d, np.zeros((n_free, 4), np.float32)]).reshape(-1).astype(np.float32)),
+            mx.array(np.concatenate([[triangle_dist.get(int(a), 0.0) for a in cen], np.zeros(n_free)]).astype(np.float32)),
+            len(cen) + n_free,
+        )
+        self.skm = mx.array(np.sqrt(KB * temperature / m).astype(np.float32))
         self.key = mx.random.key(seed)
         # One traced graph per input shape: building the per-step graph in Python costs more
         # than running it for small batches.
@@ -279,19 +397,24 @@ class Dynamics:
         return x2, v
 
     def _advance_with_key(self, x, v, f, key):
-        dt = self.dt
-        v = self.rattle_v(x, v + dt * f * self.inv_m[None, :, None])
-        x1 = x + 0.5 * dt * v
+        """One LangevinMiddle step of positions and velocities in a single kernel:
+        kick, half drift, thermostat, half drift, SHAKE, with the RATTLE velocity stage after
+        the kick, the thermostat and the SHAKE. The velocity carries the constraint correction
+        accumulated by SHAKE rather than (x_new - x_unconstrained) / dt, whose rounding in single
+        precision would add noise, and whose use of (x_new - x_old) / dt would halve the
+        thermostat noise."""
+        B, N = x.shape[0], x.shape[1]
         key, sub = mx.random.split(key)
-        v = self.a * v + float(np.sqrt(1.0 - self.a**2)) * self.sqrt_kt_m * mx.random.normal(v.shape, key=sub)
-        v = self.rattle_v(x1, v)  # thermostat noise along a constraint must not survive the step
-        x2u = x1 + 0.5 * dt * v
-        x2 = self.shake(x2u, x)
-        # carry the post-noise velocity plus the constraint correction. (x2 - x)/dt would be the
-        # AVERAGE of the pre- and post-noise velocities, which halves the thermostat noise every
-        # step: measured <T> 225 K for a 298 K target before this fix.
-        v = self.rattle_v(x2, v + (x2 - x2u) / dt)
-        return x2, v, key
+        noise = mx.random.normal(v.shape, key=sub)
+        centre, count, partner, distance, pair, n_units = self.units
+        cst = mx.array(np.array([self.dt, self.a, np.sqrt(1.0 - self.a**2)], np.float32))
+        meta = mx.array(np.array([n_units, B, N, self.shake_iters], np.uint32))
+        x2, v2 = _advance_k(
+            inputs=[x.reshape(-1), v.reshape(-1), f.reshape(-1), noise.reshape(-1), self.inv_m, self.skm,
+                    centre, count, partner, distance, pair, cst, meta],
+            grid=(n_units * B, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(B * N * 3,), (B * N * 3,)], output_dtypes=[mx.float32, mx.float32])
+        return x2.reshape(B, N, 3), v2.reshape(B, N, 3), key
 
     def step(self, x, v, f, box, nbr, nnb):
         x2, v = self._advance(x, v, f)
