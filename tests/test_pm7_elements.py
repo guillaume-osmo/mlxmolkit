@@ -98,6 +98,23 @@ def test_pm7_expanded_batch(metal, monkeypatch):
         np.testing.assert_allclose(result['charges'], scalar['charges'], atol=3e-4, rtol=0)
 
 
+@pytest.mark.parametrize('atoms, coordinates, heat, charges', [
+    pytest.param(*molecule(11), 58.60754, [0.494443, -0.494443], id='diagonal'),
+    pytest.param([1, 11], [[1.85, 0, 0], [0, 0, 0]], 58.60754,
+                 [-0.494444, 0.494444], id='axial-reversed'),
+    pytest.param([11, 1], [[0, 0, 0], [2.05, 0, 0]], 74.81992,
+                 [0.513988, -0.513988], id='axial-stretched'),
+])
+def test_pm7_nah_cpu_batch_matches_mopac(atoms, coordinates, heat, charges):
+    coords = np.asarray(coordinates, dtype=np.float64)
+    result, = nddo_energy_batch([(atoms, coords)], method='PM7', use_metal=False)
+
+    # OpenMOPAC PM7 1SCF on the same frozen Cartesian coordinates.
+    assert result['converged']
+    assert result['heat_of_formation_kcal'] == pytest.approx(heat, abs=1e-4, rel=0)
+    np.testing.assert_allclose(result['charges'], charges, atol=1e-5, rtol=0)
+
+
 @pytest.mark.parametrize('z', [13, 21, 26, 28, 33, 51])
 def test_pm7_expanded_gradient(z):
     from mlxmolkit.nddo.anal_grad import analytical_gradient
