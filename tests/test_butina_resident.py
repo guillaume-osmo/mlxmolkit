@@ -1,0 +1,72 @@
+import mlx.core as mx
+import numpy as np
+import pytest
+from rdkit import DataStructs
+from rdkit.ML.Cluster import Butina
+
+from mlxmolkit import butina_tanimoto_resident
+
+
+@pytest.mark.parametrize("reordering", [True, False])
+@pytest.mark.parametrize("width", [1, 32, 67])
+def test_resident_butina_matches_rdkit_at_cutoff_boundaries(reordering, width):
+    rng = np.random.default_rng(463)
+    words = rng.integers(0, 2**32, size=(129, width), dtype=np.uint32)
+    words[::7] = 0
+    words[0, 0] = 1
+    words[7, 0] = 3
+    words[8] = words[0]
+    raw = words.view(np.uint8)
+    fps = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in raw]
+    distances = np.array([
+        DataStructs.BulkTanimotoSimilarity(fp, fps, returnDistance=True) for fp in fps
+    ])
+    np.fill_diagonal(distances, 0.0)
+    packed = mx.array(words)
+    for cutoff in (0, 0.35, 0.5, np.nextafter(0.5, 1.0), 1):
+        expected = Butina.ClusterData(
+            distances, len(fps), 1 - cutoff, isDistData=True, reordering=reordering,
+        )
+        actual = butina_tanimoto_resident(packed, cutoff, reordering=reordering)
+        assert tuple(actual.clusters()) == expected
+
+
+def test_resident_butina_empty_or_insufficient_memory():
+    empty = mx.zeros((0, 32), dtype=mx.uint32)
+    assert butina_tanimoto_resident(empty, 0.4).clusters() == []
+    no_bits = mx.zeros((4, 0), dtype=mx.uint32)
+    assert butina_tanimoto_resident(no_bits, 0.4).clusters() == [(3,), (2,), (1,), (0,)]
+    with pytest.raises(MemoryError, match="packed Butina adjacency needs"):
+        butina_tanimoto_resident(mx.zeros((9, 32), dtype=mx.uint32), 0.4, max_graph_bytes=35)
+
+
+@pytest.mark.parametrize("width", [32, 67])
+def test_resident_graph_mirrors_partial_tiles_exactly(width):
+    from mlxmolkit._butina_resident import _graph_kernel
+    from mlxmolkit._packed import _popcounts
+
+    rng = np.random.default_rng(371)
+    words = rng.integers(0, 2**32, size=(65, width), dtype=np.uint32)
+    words &= rng.integers(0, 2**32, size=words.shape, dtype=np.uint32)
+    words[64] = words[0]
+    words[16] = 0
+    fingerprints = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in words]
+    distances = np.array([
+        DataStructs.BulkTanimotoSimilarity(fp, fingerprints, returnDistance=True) for fp in fingerprints
+    ])
+    expected = distances <= 0.75
+    np.fill_diagonal(expected, False)
+
+    packed = mx.array(words)
+    stride = (len(words) + 31) // 32
+    tiles = stride * (stride + 1) // 2
+    minimum = (np.arange(32 * width + 1, dtype=np.uint32) + 3) // 4
+    minimum[0] = 1
+    graph = _graph_kernel(width if width == 32 else 0)(
+        inputs=[packed, _popcounts(packed), mx.array(minimum)],
+        grid=(32 * tiles, 8, 1), threadgroup=(32, 8, 1),
+        output_shapes=[(len(words), stride)], output_dtypes=[mx.uint32], stream=mx.gpu,
+    )[0]
+    mask = np.unpackbits(np.asarray(graph).view(np.uint8), axis=1, bitorder="little")
+    np.testing.assert_array_equal(mask[:, :len(words)], expected)
+    assert not mask[:, len(words):].any()
