@@ -51,6 +51,7 @@ _LAZY_EXPORTS = {
     "aap_similarity": "mlxmolkit.atom_paths",
     "morgan_fingerprints_mlx": "mlxmolkit.morgan_mlx",
     "FingerprintSearchIndex": "mlxmolkit.similarity",
+    "ResidentTanimotoIndex": "mlxmolkit._resident_topk",
     "iter_fingerprint_similarity_blocks": "mlxmolkit.similarity",
     "ATOM_FEATURE_NAMES": "mlxmolkit.dipole_features",
     "DipoleFeatureTensors": "mlxmolkit.dipole_features",
@@ -156,6 +157,7 @@ __all__ = [
     "aap_similarity",
     "morgan_fingerprints_mlx",
     "FingerprintSearchIndex",
+    "ResidentTanimotoIndex",
     "iter_fingerprint_similarity_blocks",
     # Dense-FP similarity
     "erg_fp_from_mols",
