@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from rdkit import DataStructs
 
 from mlxmolkit import FingerprintSearchIndex, ResidentTanimotoIndex
 
@@ -34,8 +35,6 @@ def test_resident_tanimoto_empty_and_padding():
 
 @pytest.mark.parametrize(("size", "hits"), [(2051, 8), (4101, 32)])
 def test_resident_topk_matches_rdkit_for_explicit_queries(size, hits):
-    from rdkit import DataStructs
-
     rng = np.random.default_rng(93)
     words = rng.integers(0, 2**32, size=(size, 32), dtype=np.uint32)
     words[1200:1203] = words[4]
@@ -46,3 +45,34 @@ def test_resident_topk_matches_rdkit_for_explicit_queries(size, hits):
     scores, actual_indices = ResidentTanimotoIndex(words).search(words[indices], np.int64(hits))
     np.testing.assert_array_equal(actual_indices, order)
     np.testing.assert_array_equal(scores, np.take_along_axis(expected, order, axis=1))
+
+
+@pytest.mark.parametrize("size", [4095, 4096])
+def test_resident_topk_keeps_exact_thresholds_at_tile_crossover(size):
+    query = np.full((1, 64), 0xFFFFFFFF, dtype=np.uint32)
+    query[0, -1] = 0x7FFFFFFF
+    words = np.zeros((size, 64), dtype=np.uint32)
+    words[[0, 127, 256, 513, size - 1]] = query
+    words[[0, 127, 256, 513, size - 1], 0] = 0xFFFFFFFE
+    words[[1, 128, 255, 512, size - 2]] = 0xFFFFFFFF
+
+    reference = DataStructs.CreateFromBinaryText(query[0].tobytes())
+    targets = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in words]
+    scores = np.asarray(DataStructs.BulkTanimotoSimilarity(reference, targets))
+    # These fractions have adjacent denominators near the 2048-bit limit.
+    # The lower-scoring tie at row 0 must never precede the higher-scoring row 1.
+    low, high = scores[:2]
+    assert low == 2046 / 2047
+    assert high == 2047 / 2048
+
+    index = ResidentTanimotoIndex(words)
+    for threshold in (low, np.nextafter(low, 1.0), high, np.nextafter(high, 1.0)):
+        eligible = np.flatnonzero(scores >= threshold)
+        order = eligible[np.argsort(-scores[eligible], kind="stable")]
+        actual_scores, actual_indices = index.search(query, 32, threshold)
+        expected_indices = np.full(32, -1, dtype=np.int64)
+        expected_scores = np.full(32, np.nan)
+        expected_indices[:len(order)] = order
+        expected_scores[:len(order)] = scores[order]
+        np.testing.assert_array_equal(actual_indices[0], expected_indices)
+        np.testing.assert_array_equal(actual_scores[0], expected_scores)
