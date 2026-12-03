@@ -1,4 +1,4 @@
-"""Exact Tanimoto top-k with Metal-resident candidates."""
+"""Exact Tanimoto top-k with native CPU and Metal search paths."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -7,6 +7,17 @@ import mlx.core as mx
 import numpy as np
 
 from ._packed import _as_words, _popcounts, _positive_int
+
+try:
+    from ._neon_topk import search_top8 as _search_top8_neon
+except ImportError:
+    _search_top8_neon = None
+
+
+# Limit automatic NEON selection to the measured low-latency workloads.
+_NEON_AUTO_MAX_TARGETS = 20_000
+_NEON_AUTO_MAX_QUERIES = 64
+_NEON_AUTO_MAX_PAIRS = 160_000
 
 _INDEX_MASK = (1 << 27) - 1
 _COMMON_MASK = (1 << 12) - 1
@@ -135,38 +146,83 @@ def _merge_topk():
     )
 
 
+def _is_neon_array(value):
+    return (isinstance(value, np.ndarray) and value.ndim == 2
+            and value.shape[1] == 32 and value.dtype == np.uint32)
+
+
 class ResidentTanimotoIndex:
     """Exact top-k Tanimoto for up to 2,048 packed bits and k <= 32.
 
-    Candidate scoring and selection run on Metal. Only the requested hits
-    and their counts are read back to reconstruct the exact float64 scores.
-    Equal scores are sorted by ascending original fingerprint index.
+    Metal computes candidates and merges them on-device for larger batches.
+    Small CPU-resident top-8 searches can use an optional ARM NEON kernel
+    when the library contains 1,024-bit fingerprints. Equal scores are sorted by
+    ascending original fingerprint index.
     """
 
     def __init__(self, fingerprints):
-        self._bits = _as_words(fingerprints)
-        n, width = self._bits.shape
-        if width > 64 or n > _INDEX_MASK + 1:
+        host = _search_top8_neon is not None and _is_neon_array(fingerprints)
+        bits = fingerprints if host else _as_words(fingerprints)
+        self._size, self._width = bits.shape
+        if self._width > 64 or self._size > _INDEX_MASK + 1:
             raise ValueError("resident Tanimoto requires up to 2,048 bits and 2^27 rows")
-        self._width = width
-        if width == 0:
-            self._bits = mx.zeros((n, 1), dtype=mx.uint32)
-        self._counts = _popcounts(self._bits)
-        self._references_t = mx.contiguous(self._bits.T)
-        mx.eval(self._counts, self._references_t)
+        self._metal_cache = None
+        self._host_counts = None
+        if host:
+            self._bits = np.array(bits, order="C", copy=True)
+            self._host_counts = np.bitwise_count(self._bits).sum(axis=1, dtype=np.uint16)
+        else:
+            self._bits = bits
+            self._metal_index()
 
-    def search(self, queries, k: int, threshold: float = 0.0):
-        """Return float64 scores and int64 row indices in RDKit score order."""
+    def _metal_index(self):
+        if self._metal_cache is None:
+            bits = _as_words(self._bits)
+            if self._width == 0:
+                bits = mx.zeros((self._size, 1), dtype=mx.uint32)
+            counts = _popcounts(bits)
+            references_t = mx.contiguous(bits.T)
+            mx.eval(counts, references_t)
+            self._metal_cache = bits, counts, references_t
+        return self._metal_cache
+
+    def search(self, queries, k: int, threshold: float = 0.0, *, backend: str = "auto"):
+        """Return float64 scores and int64 row indices in RDKit score order.
+
+        Auto uses NEON for small eligible NumPy batches. Select 'metal' to
+        force GPU search or 'neon' to require the native CPU top-8 path.
+        """
         _positive_int(k, "k")
         k = int(k)
         if k > 32:
             raise ValueError("resident Tanimoto supports up to 32 hits")
         if not 0 <= threshold <= 1:
             raise ValueError("threshold must be in [0, 1]")
+        if backend not in ("auto", "metal", "neon"):
+            raise ValueError("backend must be 'auto', 'metal', or 'neon'")
+        neon_ready = self._host_counts is not None and k == 8 and _is_neon_array(queries)
+        if backend == "neon" and not neon_ready:
+            raise ValueError("NEON requires the native extension and 1,024-bit NumPy uint32 top-8 inputs")
+        if neon_ready and (backend == "neon" or (
+            backend == "auto"
+            and self._size <= _NEON_AUTO_MAX_TARGETS
+            and queries.shape[0] <= _NEON_AUTO_MAX_QUERIES
+            and self._size * queries.shape[0] <= _NEON_AUTO_MAX_PAIRS
+        )):
+            q = np.require(queries, requirements=["C", "A"])
+            q_counts = np.bitwise_count(q).sum(axis=1, dtype=np.uint16)
+            scores, indices = _search_top8_neon(q, self._bits, q_counts, self._host_counts)
+            if threshold > 0:
+                below = scores < threshold
+                scores[below] = np.nan
+                indices[below] = -1
+            return scores, indices
+
+        references, ref_counts, references_t = self._metal_index()
         self_search = queries is None
         if self_search:
-            bits = self._bits
-            counts = self._counts
+            bits = references
+            counts = ref_counts
         else:
             bits = _as_words(queries)
             if bits.shape[1] != self._width:
@@ -175,7 +231,7 @@ class ResidentTanimotoIndex:
                 bits = mx.zeros((bits.shape[0], 1), dtype=mx.uint32)
             counts = _popcounts(bits)
         q_count = bits.shape[0]
-        n = self._bits.shape[0]
+        n = self._size
         scores = np.full((q_count, k), np.nan)
         indices = np.full((q_count, k), -1, dtype=np.int64)
         if not n or not q_count:
@@ -193,14 +249,14 @@ class ResidentTanimotoIndex:
             end = min(start + 256, q_count)
             rows = end - start
             keys = tile_topk(
-                inputs=[bits[start:end], self._references_t, counts[start:end], self._counts,
+                inputs=[bits[start:end], references_t, counts[start:end], ref_counts,
                         mx.array([retained, self_search, start], dtype=mx.uint32)],
                 grid=(32 * tiles, rows, 1), threadgroup=(32, 1, 1),
                 output_shapes=[(rows, tiles * retained)], output_dtypes=[mx.int64],
                 stream=mx.gpu,
             )[0]
             packed_hits = _merge_topk()(
-                inputs=[keys, counts[start:end], self._counts, mx.array([retained], dtype=mx.uint32)],
+                inputs=[keys, counts[start:end], ref_counts, mx.array([retained], dtype=mx.uint32)],
                 grid=(32 * rows, 1, 1), threadgroup=(32, 1, 1),
                 output_shapes=[(rows, retained)], output_dtypes=[mx.int64], stream=mx.gpu,
             )[0]

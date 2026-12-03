@@ -46,6 +46,14 @@ class BuildExt(build_ext):
         super().run()
         self._build_mmff_extract()
 
+    def build_extension(self, ext):
+        if ext.name == "mlxmolkit._neon_topk":
+            if sys.platform != "darwin":
+                return
+            if os.uname().machine != "arm64" and not self.plat_name.endswith(("arm64", "universal2")):
+                return
+        super().build_extension(ext)
+
     def _build_mmff_extract(self):
         mode = os.environ.get("MLXMOLKIT_MMFF_CPP", "auto").lower()
         required = mode in ("1", "on", "true", "require")
@@ -108,6 +116,19 @@ if np is not None:
             include_dirs=[np.get_include()],
             language="c++",
             extra_compile_args=["-std=c++17", "-O3", "-DNDEBUG"],
+        )
+    )
+
+    # Register the source on every build host so an sdist can be built for
+    # Apple Silicon later. BuildExt skips it on unsupported platforms.
+    ext_modules.append(
+        Extension(
+            "mlxmolkit._neon_topk",
+            ["mlxmolkit/_neon_topk.cpp"],
+            include_dirs=[np.get_include()],
+            language="c++",
+            extra_compile_args=["-std=c++17", "-O3", "-DNDEBUG"],
+            optional=True,
         )
     )
 
