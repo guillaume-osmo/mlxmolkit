@@ -126,10 +126,10 @@ if (lane == 0) degrees[row] = degree;
     )
 
 
-@lru_cache(maxsize=1)
-def _assign_kernel():
+@lru_cache(maxsize=3)
+def _assign_kernel(threads: int):
     return mx.fast.metal_kernel(
-        name="butina_resident_assign",
+        name=f"butina_resident_assign_{threads}",
         input_names=["graph", "initial_degrees", "reorder"],
         output_names=["labels", "centroids", "cluster_count", "degrees", "members", "active_words"],
         source="""
@@ -256,7 +256,7 @@ while (cluster < n) {
     threadgroup_barrier(barrier);
 }
 if (lane == 0) cluster_count[0] = cluster;
-""",
+""".replace("constexpr int threads = 256;", f"constexpr int threads = {threads};"),
     )
 
 
@@ -307,9 +307,17 @@ def butina_tanimoto_resident(
         inputs=[graph], grid=(32 * n, 1, 1), threadgroup=(32, 1, 1),
         output_shapes=[(n,)], output_dtypes=[mx.int32], stream=mx.gpu,
     )[0]
-    labels, centroids, count, *_ = _assign_kernel()(
+    # A larger single group partitions the candidate scan and active words
+    # among more lanes. Keep the smaller group for short scans.
+    if n >= 20_000:
+        threads = 1024
+    elif n >= 12_000:
+        threads = 512
+    else:
+        threads = 256
+    labels, centroids, count, *_ = _assign_kernel(threads)(
         inputs=[graph, degrees, mx.array([reordering], dtype=mx.bool_)],
-        grid=(256, 1, 1), threadgroup=(256, 1, 1),
+        grid=(threads, 1, 1), threadgroup=(threads, 1, 1),
         output_shapes=[(n,), (n,), (1,), (n,), (n,), (stride,)],
         output_dtypes=[mx.int32] * 5 + [mx.uint32], stream=mx.gpu,
     )

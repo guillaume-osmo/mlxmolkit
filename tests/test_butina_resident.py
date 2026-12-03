@@ -70,3 +70,19 @@ def test_resident_graph_mirrors_partial_tiles_exactly(width):
     mask = np.unpackbits(np.asarray(graph).view(np.uint8), axis=1, bitorder="little")
     np.testing.assert_array_equal(mask[:, :len(words)], expected)
     assert not mask[:, len(words):].any()
+
+
+@pytest.mark.parametrize(("size", "reordering"), [(12000, False), (20000, True)])
+def test_resident_large_assignment_preserves_ties(size, reordering):
+    groups = 512
+    rows = np.arange(size)
+    bits = rows % groups
+    words = np.zeros((size, groups // 32), dtype=np.uint32)
+    words[rows, bits // 32] = np.uint32(1) << (bits % 32).astype(np.uint32)
+    # Within a group all fingerprints match exactly. Different groups
+    # are orthogonal, so no assignment can change another group's degree.
+    group_rows = [tuple(range(group, size, groups)) for group in range(groups)]
+    group_rows.sort(key=lambda group: (len(group), group[-1]), reverse=True)
+    expected = [(group[-1], *group[:-1]) for group in group_rows]
+    result = butina_tanimoto_resident(words, 0.4, reordering=reordering)
+    assert result.clusters() == expected
