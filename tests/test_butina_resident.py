@@ -86,3 +86,48 @@ def test_resident_large_assignment_preserves_ties(size, reordering):
     expected = [(group[-1], *group[:-1]) for group in group_rows]
     result = butina_tanimoto_resident(words, 0.4, reordering=reordering)
     assert result.clusters() == expected
+
+
+@pytest.mark.parametrize("size", [11999, 12000, 19999, 20000])
+def test_resident_assignment_updates_winners_across_dispatch_boundaries(size):
+    rng = np.random.default_rng(231)
+    path_lengths = (4, 5, 7, 8, 10, 11, 13, 14)
+    path_breaks = np.cumsum(path_lengths)[:-1]
+    rows = rng.choice(size, sum(path_lengths), replace=False)
+    edge_count = sum(path_lengths) - len(path_lengths)
+    words = np.zeros((size, (edge_count + 31) // 32), dtype=np.uint32)
+    edge = 0
+    # Give each path edge its own bit. Adjacent vertices share one bit,
+    # while distinct paths and nonadjacent vertices have zero similarity.
+    for path in np.split(rows, path_breaks):
+        for left, right in zip(path, path[1:]):
+            word, offset = divmod(edge, 32)
+            words[[left, right], word] |= np.uint32(1 << offset)
+            edge += 1
+
+    active = np.sort(rows)
+    inactive = np.setdiff1d(np.arange(size), active)
+    fps = [DataStructs.CreateFromBinaryText(words[row].tobytes()) for row in active]
+    distances = np.array([
+        DataStructs.BulkTanimotoSimilarity(fp, fps, returnDistance=True) for fp in fps
+    ])
+    expected_by_mode = {}
+    cutoff = 0.25
+    for reordering in (False, True):
+        compact = Butina.ClusterData(
+            distances, len(active), 1 - cutoff, isDistData=True, reordering=reordering,
+        )
+        expected = [tuple(int(active[row]) for row in cluster) for cluster in compact]
+        singletons = inactive.tolist()
+        if reordering:
+            # Once no edges remain, original and newly isolated rows all
+            # have degree zero and share the descending-ID tie break.
+            singletons.extend(cluster[0] for cluster in expected if len(cluster) == 1)
+            expected = [cluster for cluster in expected if len(cluster) > 1]
+        expected.extend((row,) for row in sorted(singletons, reverse=True))
+        expected_by_mode[reordering] = expected
+
+        actual = butina_tanimoto_resident(words, cutoff, reordering=reordering)
+        assert actual.clusters() == expected
+
+    assert expected_by_mode[False] != expected_by_mode[True]
