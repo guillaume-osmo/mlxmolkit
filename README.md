@@ -11,6 +11,7 @@ quantum chemistry.
 |---|---|---|
 | **Conformers** | ETKDG on Metal: DG (4D) → ETK (3D) → MMFF94, 8 ETKDG variants, N×k parallel. Every returned conformer passed RDKit's embedding checks (chirality, E/Z, tetrahedral centres, linear double bonds) on its final coordinates; rejected attempts are resampled like `EmbedMultipleConfs`. Not bit-identical to RDKit (own random streams, float32 minimisers) | `generate_conformers_nk` |
 | **Clustering** | Morgan FP → Tanimoto → Butina, at 150k+ molecules with divide-and-conquer memory | `butina_tanimoto_mlx` |
+| **Molecular dynamics** | Batched fixed-volume Langevin trajectories for prepared periodic systems | [`mlxmolkit.md.run_nvt`](docs/MOLECULAR_DYNAMICS.md) |
 | **NDDO semi-empirical** | MNDO, RM1, AM1, PM3, PM6, PM7 and corrected variants; scalar and batched SCF, gradients/geometry optimization | `mlxmolkit.nddo` |
 | **xTB** | GFN0/1/2 and g-xTB energies, analytical gradients, ANCOPT geometry optimization, ALPB water solvation | `mlxmolkit.xtb` |
 | **COSMO / COSMO-RS** | σ-profiles, σ-potentials, activity coefficients, solubility in solvent mixtures | `mlxmolkit.xtb` (σ), `mlxmolkit.cosmo` (ddCOSMO) |
