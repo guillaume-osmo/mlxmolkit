@@ -39,6 +39,11 @@ _LAZY_EXPORTS = {
     "DipoleFeatureTensors": "mlxmolkit.dipole_features",
     "dipole_atom_feature_tensors": "mlxmolkit.dipole_features",
     "export_dipole_atom_feature_dataset": "mlxmolkit.dipole_features",
+    "TuningResult": "mlxmolkit.autotune",
+    "TuningFailure": "mlxmolkit.autotune",
+    "tune_validated": "mlxmolkit.autotune",
+    "Property3D": "mlxmolkit.descriptors3d",
+    "calc_3d_properties": "mlxmolkit.descriptors3d",
     # --- Shape/electrostatic descriptors (CHEESE) ---
     # Re-exported so `mlxmolkit.cheese_batch` and `opencheese.cheese_batch` are
     # the same object. opencheese.descriptors imports these from
@@ -115,4 +120,9 @@ __all__ = [
     "DipoleFeatureTensors",
     "dipole_atom_feature_tensors",
     "export_dipole_atom_feature_dataset",
+    "TuningResult",
+    "TuningFailure",
+    "tune_validated",
+    "Property3D",
+    "calc_3d_properties",
 ]
