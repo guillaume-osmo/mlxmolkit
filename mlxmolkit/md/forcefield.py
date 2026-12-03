@@ -105,9 +105,9 @@ def bonded_energy(x: mx.array, t: Topology) -> mx.array:
     p0, p1, p2, p3 = (x[:, t.tors_idx[:, k]] for k in range(4))
     b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
     n1, n2 = mx.linalg.cross(b1, b2), mx.linalg.cross(b2, b3)
-    m1 = mx.linalg.cross(n1, b2 / mx.sqrt((b2 * b2).sum(-1, keepdims=True)))
+    m1 = mx.linalg.cross(b2 / mx.sqrt((b2 * b2).sum(-1, keepdims=True)), n1)
     phi = mx.arctan2((m1 * n2).sum(-1), (n1 * n2).sum(-1))
-    # OpenMM's PeriodicTorsionForce: k (1 + cos(n phi - phase)); phi sign as in OpenMM (IUPAC)
+    # OpenMM's PeriodicTorsionForce: k (1 + cos(n phi - phase)), with the IUPAC sign of phi
     e = e + (t.tors_k * (1.0 + mx.cos(t.tors_n * phi - t.tors_phase))).sum(-1)
     return e
 

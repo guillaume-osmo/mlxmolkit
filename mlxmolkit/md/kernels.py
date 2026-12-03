@@ -1,6 +1,6 @@
 """Fused Metal kernel for the real-space nonbonded term (OpenMM NonbondedForce, PME direct part).
 
-One thread per atom over a padded full (directed) neighbour list: Lorentz-Berthelot LJ with
+One thread per atom (several for small batches) over a padded full (directed) neighbour list: Lorentz-Berthelot LJ with
 OpenMM's potential switch, plus erfc(alpha r)/r Coulomb, energy and analytic force accumulated
 in registers (no atomics; each pair is visited from both ends, energy halved). Exception
 pairs are absent from the list -- their terms live in forcefield.exception_energy.
@@ -14,11 +14,14 @@ import mlx.core as mx
 import numpy as np
 
 _SRC = """
-    uint gid = thread_position_in_grid.x;
+    uint tid = thread_position_in_grid.x;
     uint N = meta[0];
     uint B = meta[1];
     uint MAXNB = meta[2];
-    if (gid >= N * B) return;
+    uint S = meta[3];  // threads per atom: thread c takes neighbours c, c + S, c + 2 S, ...
+    if (tid >= N * B * S) return;
+    uint gid = tid / S;
+    uint c = tid - gid * S;
     uint b = gid / N;
     uint li = gid - b * N;
     float3 Lb = float3(box[3 * b], box[3 * b + 1], box[3 * b + 2]);
@@ -36,7 +39,7 @@ _SRC = """
     float e = 0.0f;
     int n = nnb[gid];
     auto nl = nbr + (size_t)gid * MAXNB;
-    for (int k = 0; k < n; k++) {
+    for (int k = (int)c; k < n; k += (int)S) {
         uint lj = (uint)nl[k];
         uint gj = b * N + lj;
         float3 d = pi - float3(pos[3 * gj], pos[3 * gj + 1], pos[3 * gj + 2]);
@@ -81,11 +84,14 @@ _SRC = """
         f += -(dlj + dc) * invr * d;
         e += 0.5f * (elj + ec);
     }
-    frc[3 * gid] = f.x;
-    frc[3 * gid + 1] = f.y;
-    frc[3 * gid + 2] = f.z;
-    epot[gid] = e;
+    frc[3 * tid] = f.x;
+    frc[3 * tid + 1] = f.y;
+    frc[3 * tid + 2] = f.z;
+    epot[tid] = e;
 """
+
+DIRECT_SPLIT = 8  # threads per atom for small batches
+DIRECT_SPLIT_MAX_ATOMS = 16384  # atoms in the whole batch up to which the split pays
 
 _kernel = mx.fast.metal_kernel(
     name="md_direct_nb",
@@ -268,15 +274,13 @@ _TORSION_SRC = _TERM_HEAD + """
     float3 b1 = P(pos, a1) - P(pos, a0), b2 = P(pos, a2) - P(pos, a1), b3 = P(pos, a3) - P(pos, a2);
     float3 n1 = cross(b1, b2), n2 = cross(b2, b3);
     float lb2 = length(b2);
-    // forcefield.bonded_energy uses phi = atan2((n1 x b2/|b2|).n2, n1.n2) = -phi_std (IUPAC)
-    float phi_std = atan2(lb2 * dot(b1, n2), dot(n1, n2));
-    float phi = -phi_std;
+    // IUPAC dihedral, the sign OpenMM uses: it matters whenever the phase is not 0 or pi.
+    float phi = atan2(lb2 * dot(b1, n2), dot(n1, n2));
     float per = prm[3 * m], ph = prm[3 * m + 1], kt = prm[3 * m + 2];
-    float dEdphi = -kt * per * sin(per * phi - ph);
-    float dEdstd = -dEdphi;  // phi = -phi_std
+    float dEdstd = -kt * per * sin(per * phi - ph);
     float nn1 = dot(n1, n1), nn2 = dot(n2, n2);
-    float3 g0 = -(lb2 / nn1) * n1;  // dphi_std / dr0 (Blondel-Karplus)
-    float3 g3 = (lb2 / nn2) * n2;   // dphi_std / dr3
+    float3 g0 = -(lb2 / nn1) * n1;  // dphi / dr0 (Blondel-Karplus)
+    float3 g3 = (lb2 / nn2) * n2;   // dphi / dr3
     float p12 = dot(b1, b2) / (lb2 * lb2), p32 = dot(b3, b2) / (lb2 * lb2);
     // Blondel & Karplus (1996) with F = r0 - r1 = -b1, G = r1 - r2 = -b2, H = r3 - r2 = b3:
     float3 g1 = -(1.0f + p12) * g0 + p32 * g3;
@@ -377,9 +381,21 @@ def build_full_nlist(pairs_per_box: list[np.ndarray], n: int) -> tuple[np.ndarra
     return nbr, np.stack(counts).astype(np.int32), maxnb
 
 
+def direct_threads_per_atom(n_atoms: int, n_boxes: int) -> int:
+    """How many threads share one atom's neighbour loop.
+
+    A thread walks its neighbours one after another, so a call can finish no sooner than the
+    longest loop however idle the device is. Small batches leave most of the device unused:
+    splitting each loop over several threads shortens it (2.5x for one 1,503-atom box, 1.2x
+    for eight on an M4 Pro). Larger batches already fill the device, and one thread per atom
+    is then fastest.
+    """
+    return DIRECT_SPLIT if n_atoms * n_boxes <= DIRECT_SPLIT_MAX_ATOMS else 1
+
+
 def direct_fused(x: mx.array, box_len: mx.array, nbr: mx.array, nnb: mx.array, maxnb: int, t,
                  qb: mx.array | None = None, alch: mx.array | None = None, lam_s: mx.array | None = None,
-                 softcore_alpha: float = 0.5) -> tuple[mx.array, mx.array]:
+                 softcore_alpha: float = 0.5, threads_per_atom: int | None = None) -> tuple[mx.array, mx.array]:
     """Real-space energy [B] and forces [B, N, 3] for every box in one launch.
 
     qb: per-box charges [B, N] (default: the topology charges in every box); alch: per-atom
@@ -390,12 +406,15 @@ def direct_fused(x: mx.array, box_len: mx.array, nbr: mx.array, nnb: mx.array, m
     alch = mx.zeros((N,), dtype=mx.int32) if alch is None else alch
     lam_s = mx.ones((B,), dtype=mx.float32) if lam_s is None else lam_s
     cst = mx.array(np.array([t.cutoff, t.switch, t.alpha, 138.935456, softcore_alpha], np.float32))
-    meta = mx.array(np.array([N, B, maxnb], np.uint32))
+    S = direct_threads_per_atom(N, B) if threads_per_atom is None else int(threads_per_atom)
+    if S < 1:
+        raise ValueError("threads_per_atom must be at least 1")
+    meta = mx.array(np.array([N, B, maxnb, S], np.uint32))
     frc, epot = _kernel(
         inputs=[x.reshape(-1), qb.reshape(-1), t.sigma, t.eps, alch, lam_s, nbr.reshape(-1), nnb.reshape(-1), box_len.reshape(-1), cst, meta],
-        grid=(B * N, 1, 1),
+        grid=(B * N * S, 1, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(B * N * 3,), (B * N,)],
+        output_shapes=[(B * N * S * 3,), (B * N * S,)],
         output_dtypes=[mx.float32, mx.float32],
     )
-    return epot.reshape(B, N).sum(-1), frc.reshape(B, N, 3)
+    return epot.reshape(B, N * S).sum(-1), frc.reshape(B, N, S, 3).sum(axis=2)
