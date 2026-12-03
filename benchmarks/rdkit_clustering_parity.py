@@ -10,39 +10,23 @@ import mlx.core as mx
 import numpy as np
 from rdkit import Chem, DataStructs, rdBase
 from rdkit.Chem import rdFingerprintGenerator
-from mlxmolkit import butina_tanimoto_device
 from rdkit.ML.Cluster import Butina
 
-def _time(fn, repeats):
-    fn()
+from mlxmolkit import butina_tanimoto_device, butina_tanimoto_resident
+
+
+def _time(run, repeats, *, warm=True):
+    if warm:
+        run()
     samples = []
     for _ in range(repeats):
         start = perf_counter()
-        value = fn()
+        value = run()
         samples.append(perf_counter() - start)
     return median(samples) * 1000, value
 
 
-def _equal(actual, expected):
-    np.testing.assert_array_equal(actual, expected)
-
-
-def _report(name, method, reference, compare, repeats):
-    # Fail before publishing a timing for a non-equivalent result.
-    compare(method(), reference())
-    reference_ms, expected = _time(reference, repeats)
-    method_ms, actual = _time(method, repeats)
-    compare(actual, expected)
-    print(f"| {name} | {reference_ms:.3f} | {method_ms:.3f} | pass |")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--molecules", type=int, default=192)
-    parser.add_argument("--repeats", type=int, default=5)
-    args = parser.parse_args()
-    if args.molecules < 16 or args.repeats < 1:
-        parser.error("need at least 16 molecules and one repeat")
+def _fixture(limit):
     smiles = [
         prefix + core + suffix
         for core in [*(("C" * n) for n in range(2, 12)), "c1ccc({})cc1".format("CC"), "C1CCCCC1"]
@@ -60,30 +44,63 @@ def main():
             if canonical not in used:
                 pool.append(mol)
                 used.add(canonical)
-    mols = pool[:args.molecules]
-    count = len(mols)
+    mols = pool[:limit]
     generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048, includeChirality=True)
-    fps = list(generator.GetFingerprints(mols))
-
+    fps = generator.GetFingerprints(mols)
     packed = b"".join(DataStructs.BitVectToBinaryText(fp) for fp in fps)
-    words = np.frombuffer(packed, dtype="<u4").reshape(count, 64)
-    cutoff = 0.4321
+    return np.frombuffer(packed, dtype="<u4").reshape(len(mols), 64)
 
-    def cpu_butina():
-        distances = np.array([DataStructs.BulkTanimotoSimilarity(fp, fps, returnDistance=True) for fp in fps])
-        return Butina.ClusterData(distances, count, 1 - cutoff, isDistData=True, reordering=True)
 
+def _rdkit_butina(fingerprints, cutoff):
+    size = len(fingerprints)
+    distances = np.zeros((size, size), np.float64)
+    for row, fp in enumerate(fingerprints):
+        distances[row, :row] = DataStructs.BulkTanimotoSimilarity(fp, fingerprints[:row], returnDistance=True)
+    for start in range(0, size, 512):
+        rows = slice(start, start + 512)
+        distances[:start, rows] = distances[rows, :start].T
+        block = distances[rows, rows]
+        block += block.T
+    return Butina.ClusterData(distances, size, 1 - cutoff, isDistData=True, reordering=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--molecules", type=int, default=192)
+    parser.add_argument("--packed", help="Optional .npy matrix of packed uint32 fingerprints")
+    parser.add_argument("--cutoff", type=float, default=0.4321)
+    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--rdkit-repeats", type=int, default=1)
+    args = parser.parse_args()
+    if args.molecules < 16 or min(args.repeats, args.rdkit_repeats) < 1:
+        parser.error("need at least 16 molecules and one repeat")
+    if not 0 <= args.cutoff <= 1:
+        parser.error("cutoff must be in [0, 1]")
+
+    words = np.load(args.packed, allow_pickle=False)[:args.molecules] if args.packed else _fixture(args.molecules)
+    if words.ndim != 2 or words.dtype != np.uint32 or not all(words.shape):
+        parser.error("expected a nonempty two-dimensional matrix of packed uint32 fingerprints")
+    fingerprints = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in words]
+    packed = mx.array(words)
+    mx.eval(packed)
     print(f"RDKit {rdBase.rdkitVersion}, MLX {mx.__version__}, {platform.platform()}.")
-    print(f"{count} unique molecules, median of {args.repeats} warm runs.")
-    print("| Case | RDKit (ms) | MLXMolKit (ms) | Agreement |")
-    print("| --- | ---: | ---: | --- |")
-    rows = [
-        ("Butina with reordered centers",
-         lambda: tuple(butina_tanimoto_device(words, cutoff).clusters()), cpu_butina,
-         lambda a, b: _equal(a == b, True)),
-    ]
-    for name, method, reference, compare in rows:
-        _report(name, method, reference, compare, args.repeats)
+    print(f"{len(words)} fingerprints at cutoff {args.cutoff}, {args.repeats} warm Metal runs.", flush=True)
+    reference_ms, expected = _time(
+        lambda: _rdkit_butina(fingerprints, args.cutoff), args.rdkit_repeats, warm=False,
+    )
+    print(f"RDKit: {reference_ms:.3f} ms, {len(expected)} ordered clusters.", flush=True)
+    for label, method in (
+        ("CSR neighbors", butina_tanimoto_device),
+        ("Metal-resident packed neighbors", butina_tanimoto_resident),
+    ):
+        def cluster():
+            result = tuple(method(packed, args.cutoff).clusters())
+            if result != expected:
+                raise AssertionError(f"{label} differs from RDKit")
+            return result
+
+        elapsed_ms, _ = _time(cluster, args.repeats)
+        print(f"{label}: {elapsed_ms:.3f} ms, exact RDKit agreement.", flush=True)
 
 
 if __name__ == "__main__":
