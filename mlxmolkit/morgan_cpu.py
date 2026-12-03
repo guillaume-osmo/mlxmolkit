@@ -18,6 +18,7 @@ def morgan_fp_bytes_from_mols(
     radius: int = 3,
     nbits: int = 1024,
     use_count_simulation: bool = True,
+    use_chirality: bool = False,
 ) -> mx.array:
     """
     Same Morgan API as the nvMolKit blog: GetMorganGenerator(radius=, fpSize=).GetFingerprints(mols).
@@ -34,6 +35,7 @@ def morgan_fp_bytes_from_mols(
         radius=radius,
         fpSize=nbits,
         countSimulation=use_count_simulation,
+        includeChirality=use_chirality,
     )
     fps = generator.GetFingerprints(mols)
     nbytes = (nbits + 7) // 8
@@ -77,6 +79,7 @@ def morgan_fp_bytes_from_smiles(
             radius=radius,
             nbits=nbits,
             use_count_simulation=True,
+            use_chirality=use_chirality,
         )
 
     nbytes = (nbits + 7) // 8

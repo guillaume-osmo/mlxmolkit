@@ -106,6 +106,8 @@ mlxmolkit = [
     # "rm1/*.json" glob was for exactly this file.
     "nddo/*.json",
     "data/bcc/*.json",
+    "_extended_charge_params/data/*.json",
+    "_extended_charge_params/LICENSE",
     # g-xtb / GFN parameter tables, added with mlxmolkit/xtb/.
     "xtb/params/*.npz",
     "xtb/params/gfn0/*.txt",

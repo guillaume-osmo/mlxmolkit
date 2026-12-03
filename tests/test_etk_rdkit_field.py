@@ -3,7 +3,7 @@
 The field is held term by term against tests/_etk_rdkit_oracle.py (RDKit's
 construct3DForceField rebuilt from the 2026.03 source). The regressions are
 the defects parity and RDKit's BFGS removed: aryl-ether C-O-C angles driven to
-a 180 deg saddle, bent sp centres, and (with RDKit >= 2026.03 bounds) ring
+a 180 deg saddle, bent sp centres, and (with RDKit >= 2026.03.5 bounds) ring
 double bonds flipped to the wrong E/Z.
 """
 import warnings
@@ -199,7 +199,7 @@ def test_sp_centres_end_linear(smi, centre):
 
 
 @pytest.mark.skipif(cp._rdkit_version() < cp._RING_DB_BOUNDS_FIXED,
-                    reason="RDKit < 2026.03 gives ring double bonds wrong 1-4 bounds")
+                    reason="RDKit < 2026.03.5 gives ring double bonds wrong 1-4 bounds")
 @pytest.mark.parametrize("smi", [
     "C=C1CC/C=C(\\C)CC[C@@H]2[C@@H]1CC2(C)C",
     "CC(C)=C1C/C=C(\\C)CC/C=C(\\C)CC1",
@@ -215,13 +215,13 @@ def test_ring_double_bonds_keep_their_ez(smi):
 
 
 def test_old_rdkit_ring_double_bond_bounds_warn_once(monkeypatch):
-    monkeypatch.setattr(cp, "_rdkit_version", lambda: (2025, 9))
+    monkeypatch.setattr(cp, "_rdkit_version", lambda: (2025, 9, 0))
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         cp._warn_ring_stereo_double_bonds(
             [Chem.AddHs(Chem.MolFromSmiles(s)) for s in ("C/C1=C\\CCCCCCC1", "CC/C=C/C1CC/C=C/CC1")])
     assert len([x for x in w if issubclass(x.category, RuntimeWarning)]) == 1
-    monkeypatch.setattr(cp, "_rdkit_version", lambda: (2026, 3))
+    monkeypatch.setattr(cp, "_rdkit_version", lambda: (2026, 3, 5))
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         cp._warn_ring_stereo_double_bonds([Chem.AddHs(Chem.MolFromSmiles("C/C1=C\\CCCCCCC1"))])
@@ -234,3 +234,13 @@ def test_etk_slices_respect_the_hessian_budget():
     assert sl == [(0, 2), (2, 4), (4, 5)]
     assert cp._etk_slices(np.array([100]), budget=1) == [(0, 1)]
     assert cp._etk_slices(np.zeros(0, int)) == []
+
+
+@pytest.mark.parametrize("version,fixed", [
+    ("2026.03.1", False), ("2026.03.4", False), ("2026.03.5", True), ("2026.09.1pre", True),
+])
+def test_ring_bounds_fix_uses_rdkit_patch_version(monkeypatch, version, fixed):
+    import rdkit
+
+    monkeypatch.setattr(rdkit, "__version__", version)
+    assert (cp._rdkit_version() >= cp._RING_DB_BOUNDS_FIXED) is fixed

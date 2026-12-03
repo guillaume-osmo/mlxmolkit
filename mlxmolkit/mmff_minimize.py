@@ -14,6 +14,7 @@ per conformer has negligible memory overhead.
 """
 from __future__ import annotations
 
+from numbers import Integral
 from pathlib import Path
 from typing import List, Optional
 
@@ -89,6 +90,8 @@ def _mmff_grad_csr(mmff_params_list: List[MMFFParams], conf_counts: List[int]):
 def _pack_mmff_for_nk(
     mmff_params_list: List[MMFFParams],
     conf_counts: List[int],
+    *,
+    use_lbfgs: bool = False,
 ) -> dict:
     """Pack N molecules × k conformers into flat Metal buffers.
 
@@ -96,6 +99,15 @@ def _pack_mmff_for_nk(
     Params are replicated k times per molecule (negligible overhead).
     """
     n_mols_logical = len(mmff_params_list)
+    if len(conf_counts) != n_mols_logical or any(
+        isinstance(k, bool) or not isinstance(k, Integral) or k < 0 for k in conf_counts
+    ):
+        raise ValueError("conf_counts must contain one non-negative integer per molecule")
+    coords = sum(int(k) * (3 * p.n_atoms) for p, k in zip(mmff_params_list, conf_counts))
+    workspace = (2 * LBFGS_M * coords if use_lbfgs else
+                 sum(int(k) * (3 * p.n_atoms) ** 2 for p, k in zip(mmff_params_list, conf_counts)))
+    if max(3 * coords, workspace) > np.iinfo(np.int32).max:
+        raise ValueError("MMFF batch exceeds Metal workspace indexing limits. Reduce batch size or use L-BFGS.")
     C = sum(conf_counts)
 
     # Build atom_starts for C 'molecules' (each conformer = 1 molecule)
@@ -107,7 +119,8 @@ def _pack_mmff_for_nk(
         n_terms = n_a * 3
         for _ in range(k):
             atom_starts[c + 1] = atom_starts[c] + n_a
-            hessian_starts[c + 1] = hessian_starts[c] + n_terms * n_terms
+            if not use_lbfgs:
+                hessian_starts[c + 1] = hessian_starts[c] + n_terms * n_terms
             c += 1
 
     total_pos_size = int(atom_starts[-1]) * 3
@@ -329,7 +342,14 @@ def mmff_minimize_nk(
     -------
     out_pos, energies, converged
     """
-    packed = _pack_mmff_for_nk(mmff_params_list, conf_counts)
+    if isinstance(max_iters, bool) or not isinstance(max_iters, Integral) or max_iters < 0:
+        raise ValueError("max_iters must be a non-negative integer")
+    packed = _pack_mmff_for_nk(mmff_params_list, conf_counts, use_lbfgs=use_lbfgs)
+    positions_3d = np.asarray(positions_3d, dtype=np.float32).reshape(-1)
+    if positions_3d.size != packed["total_pos_size"] or not np.isfinite(positions_3d).all():
+        raise ValueError("positions_3d must have one finite XYZ row per atom of each conformer")
+    if not packed["C"]:
+        return positions_3d, np.empty(0, dtype=np.float32), np.empty(0, dtype=bool)
     packed['config'] = mx.array(np.array([packed['C'], max_iters, grad_tol], dtype=np.float32))
     grad_mode = GRAD_GATHER if parallel_grad else GRAD_SERIAL
 
@@ -414,4 +434,17 @@ def mmff_minimize_nk(
         )
 
     mx.eval(outputs[0], outputs[1], outputs[2])
-    return np.array(outputs[0]), np.array(outputs[1]), np.array(outputs[2]) == 0
+    optimized, energies = np.array(outputs[0]), np.array(outputs[1])
+    converged = np.asarray(outputs[2]) == 0
+    finite = np.isfinite(optimized)
+    bad = ~np.isfinite(energies)
+    if not finite.all():
+        starts = np.asarray(packed["atom_starts"], dtype=np.int64) * 3
+        bad |= np.add.reduceat(~finite, starts[:-1]) > 0
+    if bad.any():
+        counts = np.diff(np.asarray(packed["atom_starts"], dtype=np.int64)) * 3
+        restore = np.repeat(bad, counts)
+        optimized[restore] = positions_3d[restore]
+        energies[bad] = np.nan
+        converged[bad] = False
+    return optimized, energies, converged

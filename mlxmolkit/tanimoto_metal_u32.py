@@ -10,6 +10,11 @@ from typing import Optional
 
 import mlx.core as mx
 
+def _validate_words(words: mx.array) -> None:
+    if words.ndim != 2 or words.dtype != mx.uint32:
+        raise ValueError("expected a two-dimensional uint32 fingerprint array")
+
+
 TILE = 16
 MAX_WORDS = 64  # 2048 bits
 
@@ -21,7 +26,7 @@ uint nwords = a_shape[1];
 if (tid >= N) { return; }
 uint sum_ = 0;
 for (uint k = 0; k < nwords; k++) {
-  uint v = a[tid * nwords + k];
+  uint v = a[(size_t)tid * nwords + k];
   uint x = v - ((v >> 1) & 0x55555555u);
   x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
   x = (x + (x >> 4)) & 0x0F0F0F0Fu;
@@ -51,7 +56,7 @@ uint bj = bx * 16 + tx;
 if (tx == 0) {
   if (ai < Na) {
     for (uint k = 0; k < nwords; k++) {
-      A_tile[ty][k] = a[ai * nwords + k];
+      A_tile[ty][k] = a[(size_t)ai * nwords + k];
     }
   } else {
     for (uint k = 0; k < nwords; k++) {
@@ -62,7 +67,7 @@ if (tx == 0) {
 if (ty == 0) {
   if (bj < Nb) {
     for (uint k = 0; k < nwords; k++) {
-      B_tile[tx][k] = b[bj * nwords + k];
+      B_tile[tx][k] = b[(size_t)bj * nwords + k];
     }
   } else {
     for (uint k = 0; k < nwords; k++) {
@@ -95,7 +100,7 @@ for (uint k = 0; k < nwords; k++) {
   inter += (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + ((x >> 24) & 0xFFu);
 }
 uint union_ = cnt_i + cnt_j - inter;
-out[i * Nb + j] = (float)inter / ((float)union_ + 1e-12f);
+out[(size_t)i * Nb + j] = (float)inter / ((float)union_ + 1e-12f);
 """
 
 # Tiled kernel, upper-triangle only: skip compute for j <= i, write 0
@@ -117,7 +122,7 @@ uint bj = bx * 16 + tx;
 if (tx == 0) {
   if (ai < Na) {
     for (uint k = 0; k < nwords; k++) {
-      A_tile[ty][k] = a[ai * nwords + k];
+      A_tile[ty][k] = a[(size_t)ai * nwords + k];
     }
   } else {
     for (uint k = 0; k < nwords; k++) {
@@ -128,7 +133,7 @@ if (tx == 0) {
 if (ty == 0) {
   if (bj < Nb) {
     for (uint k = 0; k < nwords; k++) {
-      B_tile[tx][k] = b[bj * nwords + k];
+      B_tile[tx][k] = b[(size_t)bj * nwords + k];
     }
   } else {
     for (uint k = 0; k < nwords; k++) {
@@ -142,7 +147,7 @@ uint i = ai;
 uint j = bj;
 if (i >= Na || j >= Nb) { return; }
 if (j <= i) {
-  out[i * Nb + j] = 0.0f;
+  out[(size_t)i * Nb + j] = 0.0f;
   return;
 }
 uint cnt_i = 0, cnt_j = 0, inter = 0;
@@ -165,18 +170,18 @@ for (uint k = 0; k < nwords; k++) {
   inter += (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + ((x >> 24) & 0xFFu);
 }
 uint union_ = cnt_i + cnt_j - inter;
-out[i * Nb + j] = (float)inter / ((float)union_ + 1e-12f);
+out[(size_t)i * Nb + j] = (float)inter / ((float)union_ + 1e-12f);
 """
 
 # Naive 1D kernel: cnt_i, cnt_j from row popcount in-kernel; union = cnt_i + cnt_j - inter (no OR)
 _TANIMOTO_U32_NAIVE_SOURCE = """
-uint tid = thread_position_in_grid.x;
+size_t i = thread_position_in_grid.y;
+size_t j = thread_position_in_grid.x;
 uint Na = a_shape[0];
 uint Nb = b_shape[0];
 uint nwords = a_shape[1];
-if (tid >= Na * Nb) { return; }
-uint i = tid / Nb;
-uint j = tid % Nb;
+if (i >= Na || j >= Nb) { return; }
+size_t tid = i * Nb + j;
 uint cnt_i = 0, cnt_j = 0, inter = 0;
 for (uint k = 0; k < nwords; k++) {
   uint va = a[i * nwords + k];
@@ -202,13 +207,13 @@ out[tid] = (float)inter / ((float)union_ + 1e-12f);
 
 # Naive, upper-triangle only
 _TANIMOTO_U32_NAIVE_UPPER_SOURCE = """
-uint tid = thread_position_in_grid.x;
+size_t i = thread_position_in_grid.y;
+size_t j = thread_position_in_grid.x;
 uint Na = a_shape[0];
 uint Nb = b_shape[0];
 uint nwords = a_shape[1];
-if (tid >= Na * Nb) { return; }
-uint i = tid / Nb;
-uint j = tid % Nb;
+if (i >= Na || j >= Nb) { return; }
+size_t tid = i * Nb + j;
 if (j <= i) {
   out[tid] = 0.0f;
   return;
@@ -258,7 +263,10 @@ def _get_popcount_rows_kernel():
 
 def popcount_rows_metal(fp_u32: mx.array) -> mx.array:
     """Per-row popcount of uint32-packed fp (N, nwords) -> (N,) uint32."""
-    N = int(fp_u32.shape[0])
+    _validate_words(fp_u32)
+    N, width = fp_u32.shape
+    if not N or not width:
+        return mx.zeros((N,), dtype=mx.uint32)
     k = _get_popcount_rows_kernel()
     return k(
         inputs=[fp_u32],
@@ -334,8 +342,15 @@ def tanimoto_matrix_metal_u32(
     """
     if b is None:
         b = a
-    Na, nwords = int(a.shape[0]), int(a.shape[1])
-    Nb = int(b.shape[0])
+    _validate_words(a)
+    _validate_words(b)
+    Na, nwords = a.shape
+    Nb, b_words = b.shape
+    if nwords != b_words:
+        raise ValueError("fingerprint widths must match")
+    if not Na or not Nb or not nwords:
+        dtype = mx.float16 if output_float16 else mx.float32
+        return mx.zeros((Na, Nb), dtype=dtype)
 
     if nwords > MAX_WORDS:
         use_tiled = False
@@ -357,8 +372,8 @@ def tanimoto_matrix_metal_u32(
         kernel = _get_naive_kernel(upper_triangle_only)
         out = kernel(
             inputs=[a, b],
-            grid=(Na * Nb, 1, 1),
-            threadgroup=(256, 1, 1),
+            grid=(Nb, Na, 1),
+            threadgroup=(TILE, TILE, 1),
             output_shapes=[(Na, Nb)],
             output_dtypes=[mx.float32],
         )[0]

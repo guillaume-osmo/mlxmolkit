@@ -18,6 +18,8 @@ from __future__ import annotations
 import numpy as np
 import mlx.core as mx
 
+from .tanimoto_metal_u32 import _validate_words
+
 # ---------------------------------------------------------------------------
 # Pre-compiled kernels (compiled ONCE, cutoff passed as buffer at runtime)
 # ---------------------------------------------------------------------------
@@ -36,7 +38,7 @@ for (uint j = 0; j < N; j++) {
     if (j == i) { continue; }
     uint inter = 0;
     for (uint k = 0; k < nwords; k++) {
-        uint andv = a[i * nwords + k] & a[j * nwords + k];
+        uint andv = a[(size_t)i * nwords + k] & a[(size_t)j * nwords + k];
         uint x = andv - ((andv >> 1) & 0x55555555u);
         x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
         x = (x + (x >> 4)) & 0x0F0F0F0Fu;
@@ -57,14 +59,14 @@ if (i >= N) { return; }
 
 float c = cutoff_buf[0];
 uint cnt_i = cnt[i];
-int base = offsets[i];
+size_t base = offsets[i];
 int pos = 0;
 
 for (uint j = 0; j < N; j++) {
     if (j == i) { continue; }
     uint inter = 0;
     for (uint k = 0; k < nwords; k++) {
-        uint andv = a[i * nwords + k] & a[j * nwords + k];
+        uint andv = a[(size_t)i * nwords + k] & a[(size_t)j * nwords + k];
         uint x = andv - ((andv >> 1) & 0x55555555u);
         x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
         x = (x + (x >> 4)) & 0x0F0F0F0Fu;
@@ -127,7 +129,7 @@ for (uint j = 0; j < N; j++) {{
     if (j == i) {{ continue; }}
     uint inter = 0;
     for (uint k = 0; k < nwords; k++) {{
-        uint andv = a[i * nwords + k] & a[j * nwords + k];
+        uint andv = a[(size_t)i * nwords + k] & a[(size_t)j * nwords + k];
         uint x = andv - ((andv >> 1) & 0x55555555u);
         x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
         x = (x + (x >> 4)) & 0x0F0F0F0Fu;
@@ -148,14 +150,14 @@ if (i >= N) {{ return; }}
 
 float c = {cutoff}f;
 uint cnt_i = cnt[i];
-int base = offsets[i];
+size_t base = offsets[i];
 int pos = 0;
 
 for (uint j = 0; j < N; j++) {{
     if (j == i) {{ continue; }}
     uint inter = 0;
     for (uint k = 0; k < nwords; k++) {{
-        uint andv = a[i * nwords + k] & a[j * nwords + k];
+        uint andv = a[(size_t)i * nwords + k] & a[(size_t)j * nwords + k];
         uint x = andv - ((andv >> 1) & 0x55555555u);
         x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
         x = (x + (x >> 4)) & 0x0F0F0F0Fu;
@@ -195,9 +197,26 @@ def fused_neighbor_list_metal(
     # an int turns into the invalid literal `1f`, and mx.array rejects numpy
     # scalars such as np.float32.
     cutoff = float(cutoff)
+    if not np.isfinite(cutoff):
+        raise ValueError("cutoff must be finite")
+    _validate_words(fp_u32)
+    if not fp_u32.shape[0]:
+        return np.zeros(1, dtype=np.int32), np.empty(0, dtype=np.int32)
+    if not fp_u32.shape[1]:
+        from .tanimoto_blockwise import tanimoto_neighbors_blockwise
+
+        return tanimoto_neighbors_blockwise(fp_u32, cutoff)
     if compiled:
         return _fused_compiled(fp_u32, cutoff)
     return _fused_jit(fp_u32, cutoff)
+
+
+def _csr_offsets(counts: np.ndarray) -> np.ndarray:
+    total = counts.sum(dtype=np.int64)
+    dtype = np.int32 if total <= np.iinfo(np.int32).max else np.int64
+    offsets = np.zeros(len(counts) + 1, dtype=dtype)
+    np.cumsum(counts, dtype=dtype, out=offsets[1:])
+    return offsets
 
 
 def _fused_compiled(fp_u32: mx.array, cutoff: float) -> tuple[np.ndarray, np.ndarray]:
@@ -219,12 +238,10 @@ def _fused_compiled(fp_u32: mx.array, cutoff: float) -> tuple[np.ndarray, np.nda
     )[0]
     mx.eval(num_neighbors)
 
-    n_np = np.array(num_neighbors)
-    total = int(n_np.sum())
-    offsets = np.zeros(N + 1, dtype=np.int32)
+    offsets = _csr_offsets(np.asarray(num_neighbors))
+    total = int(offsets[-1])
     if total == 0:
         return offsets, np.array([], dtype=np.int32)
-    np.cumsum(n_np, out=offsets[1:])
 
     k_fill = _get_compiled_fill_kernel()
     offsets_mx = mx.array(offsets)
@@ -265,12 +282,10 @@ def _fused_jit(fp_u32: mx.array, cutoff: float) -> tuple[np.ndarray, np.ndarray]
     )[0]
     mx.eval(num_neighbors)
 
-    n_np = np.array(num_neighbors)
-    total = int(n_np.sum())
-    offsets = np.zeros(N + 1, dtype=np.int32)
+    offsets = _csr_offsets(np.asarray(num_neighbors))
+    total = int(offsets[-1])
     if total == 0:
         return offsets, np.array([], dtype=np.int32)
-    np.cumsum(n_np, out=offsets[1:])
 
     fill_src = _JIT_FILL_TEMPLATE.format(cutoff=cutoff)
     fill_kernel = mx.fast.metal_kernel(

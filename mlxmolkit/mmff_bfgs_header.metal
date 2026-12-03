@@ -133,7 +133,7 @@ inline float stretch_bend_e(
     float d1 = 1.0f / max(ad.inv_d1, 1e-8f);
     float d2 = 1.0f / max(ad.inv_d2, 1e-8f);
     float dtheta = ad.theta_deg - theta0;
-    return 2.51210f * dtheta * ((d1-r0_ij)*kba_ij + (d2-r0_kj)*kba_kj);
+    return (143.9325f * DEG_TO_RAD) * dtheta * ((d1-r0_ij)*kba_ij + (d2-r0_kj)*kba_kj);
 }
 
 // ---- Stretch-bend gradient for one term ----

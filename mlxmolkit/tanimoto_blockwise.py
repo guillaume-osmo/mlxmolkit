@@ -22,10 +22,13 @@ from __future__ import annotations
 
 import math
 import subprocess
+from numbers import Integral
 from typing import Optional, Tuple
 
 import numpy as np
 import mlx.core as mx
+
+from .tanimoto_metal_u32 import MAX_WORDS, _validate_words, tanimoto_matrix_metal_u32
 
 
 # ---------------------------------------------------------------------------
@@ -35,7 +38,6 @@ import mlx.core as mx
 # ---------------------------------------------------------------------------
 
 _TILE = 16
-_MAX_TILED_WORDS = 64  # threadgroup memory: 16 × 64 uint32 = 4 KB per tile side
 
 _TILED_MASK_TEMPLATE = """
 uint tx = thread_position_in_threadgroup.x;
@@ -54,14 +56,14 @@ uint bj = bx * 16 + tx;
 
 if (tx == 0) {{
   if (ai < Na) {{
-    for (uint k = 0; k < nwords; k++) A_tile[ty][k] = a[ai * nwords + k];
+    for (uint k = 0; k < nwords; k++) A_tile[ty][k] = a[(size_t)ai * nwords + k];
   }} else {{
     for (uint k = 0; k < nwords; k++) A_tile[ty][k] = 0u;
   }}
 }}
 if (ty == 0) {{
   if (bj < Nb) {{
-    for (uint k = 0; k < nwords; k++) B_tile[tx][k] = b[bj * nwords + k];
+    for (uint k = 0; k < nwords; k++) B_tile[tx][k] = b[(size_t)bj * nwords + k];
   }} else {{
     for (uint k = 0; k < nwords; k++) B_tile[tx][k] = 0u;
   }}
@@ -90,7 +92,7 @@ for (uint k = 0; k < nwords; k++) {{
 }}
 uint union_ = cnt_i + cnt_j - inter;
 float sim = (float)inter / ((float)union_ + 1e-12f);
-out[ai * Nb + bj] = (sim >= {cutoff}f) ? (uint8_t)1 : (uint8_t)0;
+out[(size_t)ai * Nb + bj] = (sim >= {cutoff}f) ? (uint8_t)1 : (uint8_t)0;
 """
 
 # Cache: cutoff → compiled kernel
@@ -181,9 +183,9 @@ def tanimoto_neighbors_blockwise(
     """Divide-and-conquer neighbor extraction using tiled Metal kernels.
 
     Tiles both row and column dimensions into sub-blocks of at most
-    ``block_size × block_size`` pairs.  Each tile runs the fused
-    Metal tiled kernel (Tanimoto + threshold) and extracts only the
-    sparse neighbor indices.  GPU intermediates are freed between tiles.
+    ``block_size × block_size`` pairs. Each tile produces a threshold mask
+    on the GPU, using a fused kernel for fingerprints up to 2048 bits.
+    GPU intermediates are freed between tiles.
 
     Parameters
     ----------
@@ -203,15 +205,19 @@ def tanimoto_neighbors_blockwise(
     indices : np.ndarray, shape (total_edges,), dtype int64
         Flat neighbor index array.
     """
-    N = int(fp_u32.shape[0])
-    nwords = int(fp_u32.shape[1])
-
+    _validate_words(fp_u32)
+    cutoff = float(cutoff)
+    if not np.isfinite(cutoff):
+        raise ValueError("cutoff must be finite")
+    N, nwords = fp_u32.shape
+    for name, value in (("block_size", block_size), ("max_memory_bytes", max_memory_bytes)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, Integral) or value < 1):
+            raise ValueError(f"{name} must be a positive integer")
+    if not N:
+        return np.zeros(1, dtype=np.int64), np.empty(0, dtype=np.int64)
     if block_size is None:
         block_size = _auto_block_size(nwords, max_memory_bytes)
     block_size = min(block_size, N)
-
-    # Verify Metal kernel compiles
-    _get_mask_kernel(cutoff)
 
     # Per-row accumulator
     row_nbrs: list[list[np.ndarray]] = [[] for _ in range(N)]
@@ -224,7 +230,10 @@ def tanimoto_neighbors_blockwise(
             j1 = min(j0 + block_size, N)
             bj = fp_u32[j0:j1]
 
-            mask_mx = _metal_mask_block(ai, bj, cutoff)
+            if 0 < nwords <= MAX_WORDS:
+                mask_mx = _metal_mask_block(ai, bj, cutoff)
+            else:
+                mask_mx = tanimoto_matrix_metal_u32(ai, bj) >= cutoff
             mx.eval(mask_mx)
             mask_np = np.array(mask_mx).astype(np.bool_)
             del mask_mx

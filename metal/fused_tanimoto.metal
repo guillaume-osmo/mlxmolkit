@@ -13,7 +13,7 @@ kernel void popcount_rows(
     if (tid >= N) return;
     uint sum = 0;
     for (uint k = 0; k < nwords; k++) {
-        sum += popcount(a[tid * nwords + k]);
+        sum += popcount(a[(size_t)tid * nwords + k]);
     }
     cnt[tid] = sum;
 }
@@ -36,7 +36,7 @@ kernel void fused_tanimoto_count(
         if (j == tid) continue;
         uint inter = 0;
         for (uint k = 0; k < nwords; k++) {
-            inter += popcount(a[tid * nwords + k] & a[j * nwords + k]);
+            inter += popcount(a[(size_t)tid * nwords + k] & a[(size_t)j * nwords + k]);
         }
         uint union_ = cnt_i + cnt[j] - inter;
         float sim = (float)inter / ((float)union_ + 1e-12f);
@@ -65,7 +65,7 @@ kernel void fused_tanimoto_fill(
         if (j == tid) continue;
         uint inter = 0;
         for (uint k = 0; k < nwords; k++) {
-            inter += popcount(a[tid * nwords + k] & a[j * nwords + k]);
+            inter += popcount(a[(size_t)tid * nwords + k] & a[(size_t)j * nwords + k]);
         }
         uint union_ = cnt_i + cnt[j] - inter;
         float sim = (float)inter / ((float)union_ + 1e-12f);

@@ -14,7 +14,9 @@ def fp_uint8_to_uint32(fp_bytes: mx.array) -> mx.array:
     Convert (N, nbytes) uint8 packed bits to (N, nwords) uint32, little-endian.
     Pads so nbytes -> ceil(nbytes/4) words.
     """
-    a = np.array(fp_bytes)
+    if fp_bytes.ndim != 2 or fp_bytes.dtype != mx.uint8:
+        raise ValueError("expected a two-dimensional uint8 fingerprint array")
+    a = np.ascontiguousarray(fp_bytes)
     N, nbytes = a.shape
     nwords = (nbytes + 3) // 4
     if nbytes % 4 == 0:
@@ -28,7 +30,11 @@ def fp_uint8_to_uint32(fp_bytes: mx.array) -> mx.array:
 
 def fp_uint32_to_uint8(fp_words: mx.array, nbytes: int) -> mx.array:
     """Convert (N, nwords) uint32 back to (N, nbytes) uint8 for APIs that expect bytes."""
-    a = np.array(fp_words)
+    if fp_words.ndim != 2 or fp_words.dtype != mx.uint32:
+        raise ValueError("expected a two-dimensional uint32 fingerprint array")
+    if not 0 <= nbytes <= fp_words.shape[1] * 4:
+        raise ValueError("nbytes must fit in the fingerprint width")
+    a = np.ascontiguousarray(fp_words)
     N, nwords = a.shape
     raw = a.view(np.uint8).reshape(N, nwords * 4)
     return mx.array(raw[:, :nbytes].copy(), dtype=mx.uint8)

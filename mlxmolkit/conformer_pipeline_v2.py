@@ -28,6 +28,7 @@ import time
 import warnings
 from collections import Counter
 from dataclasses import dataclass, field
+from numbers import Integral
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
@@ -234,22 +235,23 @@ _STAGE_NONE, _STAGE_DG, _STAGE_ETK, _STAGE_MMFF = 0, 1, 2, 3
 _STAGE_NAMES = {_STAGE_DG: "dg", _STAGE_ETK: "etk", _STAGE_MMFF: "mmff"}
 
 
-# RDKit before 2026.03 gives both 1-4 pairs across a stereo double bond in a
+# RDKit before 2026.03.5 (rdkit/rdkit#9403) gives both 1-4 pairs across a stereo double bond in a
 # ring the trans window (BoundsMatrixBuilder's _getAtomStereo ignores the
 # direction a 1-4 path is walked): on humulene-type terpenes the cis pairs get
 # [3.76, 3.88] A instead of [2.76, 2.88]. ETK then twists the bond to the wrong
 # isomer and the E/Z check rejects most attempts -- RDKit 2025.09.4's own
 # srETKDGv3 rejects 40-1048 per 8 conformers of them, 2026.03.6 none.
-_RING_DB_BOUNDS_FIXED = (2026, 3)
+_RING_DB_BOUNDS_FIXED = (2026, 3, 5)
 
 
 def _rdkit_version() -> tuple:
     from rdkit import __version__
-    parts = []
-    for p in __version__.split(".")[:2]:
-        digits = "".join(ch for ch in p if ch.isdigit())
-        parts.append(int(digits) if digits else 0)
-    return tuple(parts)
+    import re
+
+    match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", __version__)
+    if match is None:
+        return (0, 0, 0)
+    return tuple(int(part or 0) for part in match.groups())
 
 
 def _warn_ring_stereo_double_bonds(mols) -> None:
@@ -264,9 +266,9 @@ def _warn_ring_stereo_double_bonds(mols) -> None:
                 from rdkit import __version__
                 warnings.warn(
                     f"RDKit {__version__} gives the cis 1-4 pairs across a stereo double bond "
-                    f"in a ring a trans bounds window (fixed in RDKit 2026.03): such "
+                    f"in a ring a trans bounds window (fixed in RDKit 2026.03.5): such "
                     f"molecules (e.g. {Chem.MolToSmiles(Chem.RemoveHs(mol))}) will mostly embed "
-                    f"with the wrong E/Z and be rejected and resampled. Use RDKit >= 2026.03.",
+                    f"with the wrong E/Z and be rejected and resampled. Use RDKit >= 2026.03.5.",
                     RuntimeWarning, stacklevel=3)
                 return
 
@@ -571,9 +573,21 @@ def generate_conformers_nk(
 
     t_start = time.time()
     N = len(smiles_list)
-    k_list = [n_confs_per_mol] * N if isinstance(n_confs_per_mol, int) else list(n_confs_per_mol)
+    k_list = [n_confs_per_mol] * N if isinstance(n_confs_per_mol, Integral) else list(n_confs_per_mol)
     if len(k_list) != N:
         raise ValueError(f"n_confs_per_mol has {len(k_list)} entries for {N} molecules")
+    if any(isinstance(k, bool) or not isinstance(k, Integral) or k < 0 for k in k_list):
+        raise ValueError("n_confs_per_mol must contain non-negative integers")
+    for name, limit in (("dg_max_iters", dg_max_iters), ("etk_max_iters", etk_max_iters),
+                        ("mmff_max_iters", mmff_max_iters)):
+        if isinstance(limit, bool) or not isinstance(limit, Integral) or limit < 0:
+            raise ValueError(f"{name} must be a non-negative integer")
+    if max_confs_per_batch is not None and (
+        isinstance(max_confs_per_batch, bool)
+        or not isinstance(max_confs_per_batch, Integral)
+        or max_confs_per_batch < 1
+    ):
+        raise ValueError("max_confs_per_batch must be a positive integer")
 
     # Determine which ETK stages to run based on variant
     run_etk = variant != "DG"
@@ -587,8 +601,8 @@ def generate_conformers_nk(
     mols, dg_params_list, etk_params_list, gate_params, mol_n_atoms = [], [], [], [], []
     for i, smi in enumerate(smiles_list):
         mol = Chem.MolFromSmiles(smi)
-        if mol is None:
-            raise ValueError(f"Invalid SMILES at index {i}: {smi}")
+        if mol is None or not mol.GetNumAtoms():
+            raise ValueError(f"Invalid SMILES at index {i}: {smi!r}")
         mol = Chem.AddHs(mol)
         mols.append(mol)
         bmat = get_bounds_matrix(mol, use_macrocycle14config=macro14)
