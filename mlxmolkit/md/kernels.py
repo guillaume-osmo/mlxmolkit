@@ -35,7 +35,7 @@ _SRC = """
     float3 f = float3(0.0f);
     float e = 0.0f;
     int n = nnb[gid];
-    const device int* nl = nbr + (size_t)gid * MAXNB;
+    auto nl = nbr + (size_t)gid * MAXNB;
     for (int k = 0; k < n; k++) {
         uint lj = (uint)nl[k];
         uint gj = b * N + lj;
@@ -161,7 +161,7 @@ _GATHER_SRC = """
     float3 w = u - float3(bs);
     float wx[5], wy[5], wz[5], dx[5], dy[5], dz[5];
     bspline5(w.x, wx, dx); bspline5(w.y, wy, dy); bspline5(w.z, wz, dz);
-    const device float* P = phi + (size_t)b * K0 * K1 * K2;
+    auto P = phi + (size_t)b * K0 * K1 * K2;
     float3 g = float3(0.0f);
     for (int a = 0; a < 5; a++) {
         int ix = (bs.x + a - 4 + K0) % K0;
@@ -224,6 +224,7 @@ _ADD = """
         atomic_fetch_add_explicit(F + 3 * a + 2, v.z, memory_order_relaxed);
     }
     inline float3 P(const device float* pos, uint a) { return float3(pos[3 * a], pos[3 * a + 1], pos[3 * a + 2]); }
+    inline float3 P(const constant float* pos, uint a) { return float3(pos[3 * a], pos[3 * a + 1], pos[3 * a + 2]); }
     inline float erfc_nr(float z) {
         float tt = 1.0f / (1.0f + 0.5f * z);
         return tt * exp(-z * z - 1.26551223f + tt * (1.00002368f + tt * (0.37409196f + tt * (0.09678418f
@@ -351,6 +352,8 @@ class BondedTerms:
         E = mx.zeros((B,), dtype=mx.float32)
         for kern, (idx, prm, T), extra in ((_bond_k, self.bond, []), (_angle_k, self.angle, []), (_tors_k, self.tors, []),
                                            (_exc_k, self.exc, [qb.reshape(-1), self.cst, esol, lam_e])):
+            if T == 0:
+                continue
             meta = mx.array(np.array([N, B, T], np.uint32))
             frc, ene = kern(inputs=[flat, idx, prm, *extra, meta], grid=(B * T, 1, 1), threadgroup=(256, 1, 1),
                             output_shapes=[(B * N * 3,), (B * T,)], output_dtypes=[mx.float32, mx.float32], init_value=0.0)

@@ -28,7 +28,6 @@ _NLIST_SRC = """
     float3 invL = 1.0f / Lb;
     float rl2 = rl[0] * rl[0];
     float3 pi = float3(pos[3 * gid], pos[3 * gid + 1], pos[3 * gid + 2]);
-    const device int* ex = excl + li * MAXEX;
     int nex = nexcl[li];
     uint cnt = 0;
     device int* out = nbr + (size_t)gid * MAXNB;
@@ -39,7 +38,9 @@ _NLIST_SRC = """
         d -= Lb * rint(d * invL);
         if (dot(d, d) >= rl2) continue;
         bool skip = false;
-        for (int e = 0; e < nex; e++) { if (ex[e] == (int)lj) { skip = true; break; } }
+        for (int e = 0; e < nex; e++) {
+            if (excl[li * MAXEX + e] == (int)lj) { skip = true; break; }
+        }
         if (skip) continue;
         if (cnt < MAXNB) out[cnt] = (int)lj;
         cnt++;
@@ -140,6 +141,8 @@ class Dynamics:
         self.pme = ff.PME(t, np.diag(np.asarray(d["box"])))
         self.bonded = kernels.BondedTerms(t)
         m = np.asarray(d["masses"], np.float64)
+        if m.shape != (t.n,) or not np.all(np.isfinite(m) & (m > 0)):
+            raise ValueError("masses must contain one finite positive mass per atom")
         self.inv_m = mx.array((1.0 / m).astype(np.float32))
         self.sqrt_kt_m = mx.array(np.sqrt(KB * temperature / m).astype(np.float32))[None, :, None]
         self.a = float(np.exp(-friction * dt_ps))
@@ -150,7 +153,8 @@ class Dynamics:
         for i, j in t.exc_set:
             ex[i].append(j)
             ex[j].append(i)
-        maxex = max(len(e) for e in ex)
+        # Bind a valid buffer even when there are no nonbonded exclusions.
+        maxex = max(1, max((len(e) for e in ex), default=0))
         excl = np.full((n, maxex), -1, np.int32)
         for i, e in enumerate(ex):
             excl[i, : len(e)] = e
@@ -160,9 +164,18 @@ class Dynamics:
         clusters: dict[int, list[tuple[int, float]]] = {}
         for i, j, dist in cons:
             i, j = int(i), int(j)
+            if not (0 <= i < n and 0 <= j < n and np.isfinite(dist) and dist > 0):
+                raise ValueError("constraints must name valid atoms and finite positive distances")
             heavy, h = (i, j) if m[i] > m[j] else (j, i)
             clusters.setdefault(heavy, []).append((h, float(dist)))
-        assert max(len(v) for v in clusters.values()) <= 4
+        if max((len(v) for v in clusters.values()), default=0) > 4:
+            raise ValueError("SHAKE supports at most four constrained partners per atom")
+        used_atoms = set(clusters)
+        for partners in clusters.values():
+            for partner, _ in partners:
+                if partner in used_atoms:
+                    raise ValueError("SHAKE requires disjoint X-H constraint clusters")
+                used_atoms.add(partner)
         cen = np.array(sorted(clusters), np.int32)
         cl_h = np.full((len(cen), 4), -1, np.int32)
         cl_d = np.zeros((len(cen), 4), np.float32)
@@ -195,6 +208,8 @@ class Dynamics:
     def shake(self, xnew, xref):
         B, N = xnew.shape[0], xnew.shape[1]
         cen, cn, ch, cd, C = self.cl
+        if not C:
+            return xnew
         meta = mx.array(np.array([C, B, N, self.shake_iters], np.uint32))
         (xo,) = _shake_k(inputs=[xnew.reshape(-1), xref.reshape(-1), self.inv_m, cen, cn, ch, cd, meta], grid=(C * B, 1, 1), threadgroup=(256, 1, 1),
                          output_shapes=[(B * N * 3,)], output_dtypes=[mx.float32], init_value=0.0)
@@ -204,12 +219,14 @@ class Dynamics:
         """Remove velocity components along the X-H constraints (RATTLE velocity stage)."""
         B, N = x.shape[0], x.shape[1]
         cen, cn, ch, cd, C = self.cl
+        if not C:
+            return v
         meta = mx.array(np.array([C, B, N, self.shake_iters], np.uint32))
         (vo,) = _rattle_k(inputs=[x.reshape(-1), v.reshape(-1), self.inv_m, cen, cn, ch, meta], grid=(C * B, 1, 1), threadgroup=(256, 1, 1),
                           output_shapes=[(B * N * 3,)], output_dtypes=[mx.float32], init_value=0.0)
         return mx.where(self.cmask, vo.reshape(B, N, 3), v)
 
-    def step(self, x, v, f, box, nbr, nnb):
+    def _advance(self, x, v, f):
         dt = self.dt
         v = self.rattle_v(x, v + dt * f * self.inv_m[None, :, None])
         x1 = x + 0.5 * dt * v
@@ -222,6 +239,10 @@ class Dynamics:
         # AVERAGE of the pre- and post-noise velocities, which halves the thermostat noise every
         # step: measured <T> 225 K for a 298 K target before this fix.
         v = self.rattle_v(x2, v + (x2 - x2u) / dt)
+        return x2, v
+
+    def step(self, x, v, f, box, nbr, nnb):
+        x2, v = self._advance(x, v, f)
         e, f = self.forces(x2, box, nbr, nnb)
         return x2, v, f, e
 
