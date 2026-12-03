@@ -131,3 +131,46 @@ def test_resident_assignment_updates_winners_across_dispatch_boundaries(size):
         assert actual.clusters() == expected
 
     assert expected_by_mode[False] != expected_by_mode[True]
+
+
+@pytest.mark.parametrize("long_chain", [False, True])
+def test_resident_static_waves_preserve_priority_and_fallback(long_chain, monkeypatch):
+    from mlxmolkit import _butina_resident as resident
+
+    if long_chain:
+        active = 96
+        edges = list(zip(range(active - 1), range(1, active)))
+    else:
+        active = 6
+        # Row 2 is a centroid in an early wave and row 3 is selected later.
+        # Both touch row 1, which must belong to higher-priority row 3.
+        edges = [(0, 2), (0, 5), (1, 2), (1, 3), (3, 4), (4, 5)]
+    n = 4099
+    cutoff = 0.25
+    words = np.zeros((n, (len(edges) + 31) // 32), dtype=np.uint32)
+    for edge, (a, b) in enumerate(edges):
+        word, bit = divmod(edge, 32)
+        words[[a, b], word] |= np.uint32(1 << bit)
+
+    fps = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in words[:active]]
+    distances = np.array([
+        DataStructs.BulkTanimotoSimilarity(fp, fps, returnDistance=True) for fp in fps
+    ])
+    expected = list(Butina.ClusterData(distances, active, 1 - cutoff, isDistData=True, reordering=False))
+    expected.extend((row,) for row in range(n - 1, active - 1, -1))
+    if not long_chain:
+        assert expected[:3] == [(5, 0, 4), (3, 1), (2,)]
+
+    fallback_calls = []
+    sequential = resident._assign_kernel
+
+    def observe_fallback(threads):
+        fallback_calls.append(threads)
+        return sequential(threads)
+
+    monkeypatch.setattr(resident, "_assign_kernel", observe_fallback)
+    result = butina_tanimoto_resident(words, cutoff, reordering=False)
+    assert bool(fallback_calls) == long_chain
+    assert result.clusters() == expected
+    np.testing.assert_array_equal(np.asarray(result.centroids)[:len(expected)], [c[0] for c in expected])
+    assert np.all(np.asarray(result.centroids)[len(expected):] == -1)
