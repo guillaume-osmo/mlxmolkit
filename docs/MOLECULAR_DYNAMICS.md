@@ -181,3 +181,17 @@ At 298 K and 1 bar the same box gives a density of 985.5 ± 0.2 kg/m³ from
 eight replicas of 1 ns, against 985.7 ± 0.5 kg/m³ from four OpenMM 8.6
 replicas of the same system and length. The uncertainties are standard
 errors over replicas started from one equilibrated structure.
+
+Two further systems built with OpenFF Sage 2.2 were compared with OpenMM in
+the same way. For 250 ethanol molecules (2,250 atoms) the density at 298 K
+and 1 bar is 781.9 ± 0.3 kg/m³ from eight replicas, against 782.0 ± 0.5
+kg/m³ from four OpenMM replicas. For one ethanol in 500 TIP3P water
+molecules, decoupling the ethanol costs 10.31 ± 0.01 kT with `run_hrex`
+(four replicates of 16 states, 1 ns per state, at 1 bar) and 10.28 ± 0.05 kT
+with OpenMM and openmmtools (four replicates of 16 independent windows of
+the same length). With the vacuum leg from OpenMM, 4.19 kT, the hydration
+free energy is -15.15 ± 0.03 kJ/mol against -15.08 ± 0.13 kJ/mol. The
+energies of both end states and of every Lennard-Jones state agree between
+the two codes to 0.02 kJ/mol. At intermediate charge states they scale the
+solute's own 1-4 charge terms differently, which changes those energies
+but not the free energy between the end states.

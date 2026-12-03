@@ -1,5 +1,6 @@
 """Free-energy estimation and replica exchange on cases with known answers."""
 
+import mlx.core as mx
 import numpy as np
 import pytest
 
@@ -121,6 +122,25 @@ def test_hrex_keeps_one_box_per_state_in_every_replicate():
         np.testing.assert_array_equal(np.sort(dynamics.state_of[group]), np.arange(4))
     np.testing.assert_array_equal(result.free_energies[:, 0], [0.0, 0.0])
     assert 0.0 <= result.swap_acceptance <= 1.0
+
+
+def test_all_state_energies_match_each_state_evaluated_alone():
+    lam_s, lam_e = decoupling_ladder([1.0, 0.0], [1.0, 0.5, 0.0])
+    dynamics, positions, box = _solvated_atom(0.6, 2, lam_s, lam_e)
+    n_boxes, n_states = dynamics.B, len(lam_s)
+    rng = np.random.default_rng(2)
+    x = mx.array(positions[None] + rng.uniform(-0.03, 0.03, (n_boxes, *positions.shape)), dtype=mx.float32)
+    lengths = mx.array(np.tile(box, (n_boxes, 1)), dtype=mx.float32)
+    neighbours, counts, _ = dynamics.nlist(x, lengths)
+    kt = 2.5
+    u = np.asarray(dynamics.reduced_energies_all_states(x, lengths, neighbours, counts, kt))
+    assert u.shape == (n_boxes, n_states)
+    for k in range(n_states):
+        dynamics.set_states(np.full(n_boxes, k))
+        energy, _ = dynamics.forces(x, lengths, neighbours, counts)
+        np.testing.assert_allclose(u[:, k], np.asarray(energy) / kt, rtol=1e-6, atol=1e-6)
+    # Decoupling a solute that attracts its neighbours changes the energy from state to state.
+    assert np.abs(u[:, 0] - u[:, -1]).max() > 1e-3
 
 
 def test_hrex_requires_whole_replicates():

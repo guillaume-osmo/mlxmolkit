@@ -1,8 +1,12 @@
 """Alchemical decoupling of one solute per box, lambda state per box (for HREX / MBAR).
 
-Same thermodynamic path as openmmtools' AbsoluteAlchemicalFactory with
-annihilate_electrostatics=True, annihilate_sterics=False (energies match an OpenMM
-implementation of this path to 1e-4 kJ/mol):
+Same end states and steric path as openmmtools' AbsoluteAlchemicalFactory with
+annihilate_electrostatics=True, annihilate_sterics=False. For one ethanol in TIP3P water the
+energies of both end states and of every steric state agree with it to 0.02 kJ/mol. At
+intermediate charge states the solute's own 1-4 charge products scale as lambda_elec^2 here
+(every solute charge is scaled) and as lambda_elec there, so those energies differ by
+(lambda^2 - lambda) times the solute's 1-4 Coulomb energy; the free energy between the end
+states does not depend on that choice.
   * solute charges scaled by lambda_elec everywhere (real space, PME, exceptions, Ewald self
     term), so intramolecular electrostatics are annihilated too;
   * solute-solvent LJ: soft-core U = lam 4 eps x (x - 1), x = 1/(alpha (1 - lam) + (r/sigma)^6);
@@ -68,14 +72,16 @@ class AlchemicalDynamics(Dynamics):
         return self._alchemical_compiled(x, box, nbr, nnb, self.lam_s, self.lam_e)
 
     def reduced_energies_all_states(self, x, box, nbr, nnb, kT):
-        """u[b, k] = E(x_b at state k) / kT for every box b and state k (one batched call)."""
-        B, N = x.shape[0], x.shape[1]
-        K = self.lam_s_ladder.shape[0]
-        xs = mx.repeat(x, K, axis=0)  # [B*K, N, 3], box-major
-        bs = mx.repeat(box, K, axis=0)
-        nb = mx.repeat(nbr.reshape(B, -1), K, axis=0).reshape(-1)
-        nn = mx.repeat(nnb.reshape(B, -1), K, axis=0).reshape(-1)
-        ls = mx.tile(self.lam_s_ladder, (B,))
-        le = mx.tile(self.lam_e_ladder, (B,))
-        e, _ = self._alchemical_compiled(xs, bs, nb, nn, ls, le)
-        return (e / kT).reshape(B, K)
+        """u[b, k] = E(x_b at state k) / kT for every box b and state k.
+
+        One evaluation of the whole batch per state, all on the same neighbour list: copying
+        the list once per state would not fit MLX's 32-bit array sizes for large batches.
+        """
+        B = x.shape[0]
+        columns = []
+        for k in range(self.lam_s_ladder.shape[0]):
+            lam_s = mx.broadcast_to(self.lam_s_ladder[k], (B,))
+            lam_e = mx.broadcast_to(self.lam_e_ladder[k], (B,))
+            energy, _ = self._alchemical_compiled(x, box, nbr, nnb, lam_s, lam_e)
+            columns.append(energy)
+        return mx.stack(columns, axis=1) / kT
