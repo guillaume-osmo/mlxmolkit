@@ -1,0 +1,158 @@
+"""Benchmark packed Metal MMFF94 against RDKit from identical ETKDG starts."""
+from __future__ import annotations
+
+import argparse
+from statistics import median
+from time import perf_counter
+
+import numpy as np
+from rdkit import Chem, rdBase
+from rdkit.Chem import rdDistGeom, rdForceFieldHelpers
+
+from mlxmolkit.mmff_minimize import mmff_minimize_nk
+from mlxmolkit.mmff_params import extract_mmff_params_many
+
+
+# Keep the input entries and order of the historical website benchmark.
+SMILES_10 = [
+    "CC(=O)OC1=CC=CC=C1C(=O)O",  # Aspirin
+    "CC(C)CC1=CC=C(C=C1)C(C)C(=O)O",  # Ibuprofen
+    "CN1C=NC2=C1C(=O)N(C(=O)N2C)C",  # Caffeine
+    "OC(=O)CC1=CC=CC=C1NC1=C(Cl)C=CC=C1Cl",  # Diclofenac
+    "CC(=O)NC1=CC=C(O)C=C1",  # Acetaminophen
+    "CC12CCC3C(CCC4=CC(=O)CCC34C)C1CCC2O",  # Testosterone
+    "OC(=O)C1=CC=CC=C1O",  # Salicylic acid
+    "COC1=CC(=CC(=C1O)OC)C=O",  # Syringaldehyde
+    "CC(=O)OCC=C",  # Allyl acetate
+    "OC1=CC=CC2=CC=CC=C12",  # 1-Naphthol
+]
+
+SMILES_50 = SMILES_10 + [
+    "CC(=O)OC1=CC=CC=C1",  # Phenyl acetate
+    "C1=CC=C(C=C1)C(=O)O",  # Benzoic acid
+    "CC(O)C1=CC=CC=C1",  # 1-Phenylethan-1-ol
+    "OC1=CC=C(C=C1)C(O)=O",  # 4-Hydroxybenzoic
+    "CC1=CC=C(C=C1)NC(=O)C",  # 4-Methylacetanilide
+    "COC1=CC=C(C=C1)C(C)C(=O)O",  # 4-Methoxy-ibuprofen analog
+    "CC1=CC(=CC=C1)C(=O)O",  # 3-Toluic acid
+    "OC1=CC=CC=C1C=O",  # Salicylaldehyde
+    "CC(=O)C1=CC=CC=C1",  # Acetophenone
+    "C1CCC(CC1)C(=O)O",  # Cyclohexanecarboxylic
+    "C1=CC=C(C=C1)CC(=O)O",  # Phenylacetic acid
+    "CC1=CC=CC=C1O",  # 2-Methylphenol
+    "OC(=O)C1CCCCC1",  # Cyclohexanecarboxylic
+    "CC(C)(C)C1=CC=C(C=C1)O",  # 4-tert-Butylphenol
+    "C1=CC=C2C(=C1)C=CC=C2",  # Naphthalene
+    "CC1=CC2=CC=CC=C2C=C1",  # 2-Methylnaphthalene
+    "OC1=CC=C2C=CC=CC2=C1",  # 2-Naphthol
+    "CC(=O)NC1=CC=CC=C1",  # Acetanilide
+    "COC1=CC=CC=C1O",  # Guaiacol
+    "CC1=CC=CC=C1",  # Toluene
+    "C1CCCCC1O",  # Cyclohexanol
+    "CC(C)C1=CC=CC=C1",  # Isopropylbenzene
+    "OC(=O)CC(O)(CC(=O)O)C(=O)O",  # Citric acid
+    "C1=CC=C(C=C1)N1C=CC=C1",  # 1-Phenylpyrrole
+    "CC(=O)OC1CC2CCC1C2",  # Bornyl acetate
+    "CC(C)=CCCC(C)=CCO",  # Geraniol
+    "CC(C)=CCCC(C)=CC=O",  # Citral
+    "CC1=CCC(CC1)C(C)=C",  # Limonene
+    "C1CC2CCCCC2CC1",  # Decalin
+    "OC(=O)C1CC1",  # Cyclopropanecarboxylic
+    "CC1(C)CC1C(=O)O",  # Chrysanthemic acid
+    "OC1=CC=C(C=C1)CC1=CC=C(O)C=C1",  # BPA
+    "CC=CC(=O)O",  # Crotonic acid
+    "C=CC(=O)O",  # Acrylic acid
+    "CC(=O)OCC",  # Ethyl acetate
+    "CCOC(=O)C1=CC=CC=C1",  # Ethyl benzoate
+    "CC(C)CC(=O)O",  # Isovaleric acid
+    "CCCCCC(=O)O",  # Hexanoic acid
+    "CCCCCCCC(=O)O",  # Octanoic acid
+    "OC(=O)C=CC1=CC=CC=C1",  # Cinnamic acid
+]
+
+
+def _embed(conformers):
+    params = rdDistGeom.ETKDGv3()
+    params.randomSeed = 42
+    params.useRandomCoords = True
+    mols = []
+    for smiles in SMILES_50:
+        mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        if len(rdDistGeom.EmbedMultipleConfs(mol, conformers, params)) != conformers:
+            raise RuntimeError(f"ETKDG did not return {conformers} conformers for {smiles}")
+        mols.append(mol)
+    return mols
+
+
+def _rdkit(mols, threads):
+    for mol in mols:
+        results = rdForceFieldHelpers.MMFFOptimizeMoleculeConfs(mol, numThreads=threads, maxIters=1000)
+        if any(status != 0 for status, _ in results):
+            raise RuntimeError("RDKit reference did not converge at 1,000 iterations")
+
+
+def _metal(mols):
+    params = extract_mmff_params_many(mols)
+    counts = [mol.GetNumConformers() for mol in mols]
+    coords = np.concatenate([
+        conformer.GetPositions().ravel() for mol in mols for conformer in mol.GetConformers()
+    ]).astype(np.float32)
+    optimized, _, _ = mmff_minimize_nk(params, counts, coords, max_iters=500)
+    start = 0
+    for mol in mols:
+        size = 3 * mol.GetNumAtoms()
+        for conformer in mol.GetConformers():
+            conformer.SetPositions(optimized[start : start + size].reshape(-1, 3).astype(np.float64))
+            start += size
+
+
+def _score(starts, endpoints):
+    # Build the same MMFF94 terms from the starts for both sets of endpoints.
+    energies, gradients = [], []
+    for original, result in zip(starts, endpoints):
+        props = rdForceFieldHelpers.MMFFGetMoleculeProperties(original)
+        for conformer in result.GetConformers():
+            ff = rdForceFieldHelpers.MMFFGetMoleculeForceField(original, props, confId=conformer.GetId())
+            coords = tuple(conformer.GetPositions().ravel())
+            atom_grad = np.asarray(ff.CalcGrad(coords)).reshape(-1, 3)
+            energies.append(ff.CalcEnergy(coords))
+            gradients.append(np.linalg.norm(atom_grad, axis=1).max())
+    return np.asarray(energies), np.asarray(gradients)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--conformers", type=int, default=50, help="Conformers per input entry")
+    parser.add_argument("--threads", type=int, default=14, help="Threads for the RDKit reference")
+    parser.add_argument("--repeats", type=int, default=5, help="Timed runs per method after warm-up")
+    args = parser.parse_args()
+    if min(args.conformers, args.threads, args.repeats) <= 0:
+        parser.error("conformers, threads and repeats must be positive")
+
+    starts = _embed(args.conformers)
+    methods = {"RDKit": lambda mols: _rdkit(mols, args.threads), "Metal BFGS": _metal}
+    times = {name: [] for name in methods}
+    endpoints = {}
+    for repeat in range(args.repeats + 1):
+        for name in methods if repeat % 2 == 0 else reversed(methods):
+            batch = [Chem.Mol(mol) for mol in starts]
+            begin = perf_counter()
+            methods[name](batch)
+            elapsed = (perf_counter() - begin) * 1000
+            if repeat:
+                times[name].append(elapsed)
+            endpoints[name] = batch
+
+    scores = {name: _score(starts, batch) for name, batch in endpoints.items()}
+    print(f"RDKit {rdBase.rdkitVersion}, {len(starts)} entries × {args.conformers} conformers")
+    for name, (energies, gradients) in scores.items():
+        delta = np.abs(energies - scores["RDKit"][0])
+        print(
+            f"{name:10} {median(times[name]):.2f} ms | within 0.1 kcal/mol "
+            f"{np.count_nonzero(delta <= 0.1)}/{len(energies)} | mean |ΔE| {delta.mean():.5f} | "
+            f"gradient p95/max {np.quantile(gradients, 0.95):.5f}/{gradients.max():.5f} kcal/mol/Å"
+        )
+
+
+if __name__ == "__main__":
+    main()

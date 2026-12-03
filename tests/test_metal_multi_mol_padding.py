@@ -15,7 +15,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from rdkit import Chem
-from rdkit.Chem import rdDistGeom
+from rdkit.Chem import rdDistGeom, rdForceFieldHelpers
 
 from mlxmolkit.mmff_metal_kernel import (
     mmff_energy_grad_metal_mega,
@@ -96,7 +96,8 @@ def test_mega_kernel_zeroes_the_padded_tail():
         assert np.isfinite(np.array(e)).all()
 
 
-def test_fused_optimizer_kernel_zeroes_the_padded_tail():
+@pytest.mark.parametrize("max_iters", [0, 1, 20])
+def test_fused_optimizer_reports_returned_geometry(max_iters):
     mols = _embed([SMALL, LARGE])
     packed, dims, max_dim, pos, offsets = _padded_inputs(mols)
     idx_buf, param_buf, all_meta, dispatch, _, _ = packed
@@ -105,13 +106,21 @@ def test_fused_optimizer_kernel_zeroes_the_padded_tail():
     _pollute_buffer_cache(total)
     pos_out, energy_out, grad_out = mmff_optimize_metal_fused(
         idx_buf, param_buf, all_meta, dispatch, offsets,
-        mx.array(pos.ravel()), len(mols), total, max_iters=20,
+        mx.array(pos.ravel()), len(mols), total, max_iters=max_iters, grad_lr=0.01,
     )
     mx.eval(pos_out, energy_out, grad_out)
     for buf in (pos_out, grad_out):
         tail = np.array(buf).reshape(len(mols), max_dim)[0, dims[0]:]
         np.testing.assert_array_equal(tail, 0.0)
-    assert np.isfinite(np.array(energy_out)).all()
+    positions = np.asarray(pos_out).reshape(len(mols), max_dim)
+    energies = np.asarray(energy_out)
+    gradients = np.asarray(grad_out).reshape(len(mols), max_dim)
+    for c, mol in enumerate(mols):
+        props = rdForceFieldHelpers.MMFFGetMoleculeProperties(mol)
+        force_field = rdForceFieldHelpers.MMFFGetMoleculeForceField(mol, props)
+        coords = tuple(float(x) for x in positions[c, : dims[c]])
+        np.testing.assert_allclose(energies[c], force_field.CalcEnergy(coords), atol=1e-4)
+        np.testing.assert_allclose(gradients[c, : dims[c]], force_field.CalcGrad(coords), atol=2e-3)
 
 
 @pytest.mark.parametrize(

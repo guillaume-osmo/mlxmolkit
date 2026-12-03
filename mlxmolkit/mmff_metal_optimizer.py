@@ -281,8 +281,8 @@ def _write_back(pb: _PaddedBatch, x_np, e_np, gn_np, n_iters, per_conf_iters, co
                 grad_norms=gn_np[sl],
                 n_iters=n_iters,
                 n_conformers=C,
-                per_conf_iters=per_conf_iters[sl].copy(),
-                converged=converged[sl].copy(),
+                per_conf_iters=None if per_conf_iters is None else per_conf_iters[sl].copy(),
+                converged=None if converged is None else converged[sl].copy(),
             )
         )
         conf_cursor += C
@@ -663,91 +663,19 @@ def mmff_optimize_metal_fused_multi_mol(
         grad_lr: gradient learning rate (step = min(max_step/gnorm, grad_lr)).
 
     Returns:
-        MultiMolResult containing per-molecule MetalBatchResult objects.
+        MultiMolResult containing energy and maximum per-atom gradient norm
+        at the returned coordinates for each conformer.
     """
-    mols: list[Chem.Mol] = []
-    all_conf_ids: list[list[int]] = []
-    params_list: list = []
-    conf_counts: list[int] = []
-
-    for mol, conf_ids in mol_specs:
-        if conf_ids is None:
-            conf_ids = [c.GetId() for c in mol.GetConformers()]
-        mols.append(mol)
-        all_conf_ids.append(conf_ids)
-        params_list.append(extract_mmff_params(mol, conf_id=conf_ids[0]))
-        conf_counts.append(len(conf_ids))
-
-    total_confs = sum(conf_counts)
-    dims_per_mol = [p.n_atoms * 3 for p in params_list]
-    max_dim = max(dims_per_mol)
-    total_padded = total_confs * max_dim
-
-    # Pack parameters (mega-kernel dispatch table)
-    (
-        idx_buf, param_buf, all_meta, dispatch, _, _,
-    ) = pack_multi_mol_for_metal(params_list, conf_counts)
-
-    # Padded position offsets
-    pos_offsets = mx.array(
-        np.arange(total_confs, dtype=np.uint32) * max_dim
-    )
-
-    # Fill padded position buffer
-    pos_np = np.zeros((total_confs, max_dim), dtype=np.float32)
-    ci = 0
-    for m_idx, (mol, cids) in enumerate(zip(mols, all_conf_ids)):
-        n_atoms = mol.GetNumAtoms()
-        for cid in cids:
-            conf = mol.GetConformer(cid)
-            for a in range(n_atoms):
-                p = conf.GetAtomPosition(a)
-                pos_np[ci, a * 3] = p.x
-                pos_np[ci, a * 3 + 1] = p.y
-                pos_np[ci, a * 3 + 2] = p.z
-            ci += 1
-
-    pos_flat = mx.array(pos_np.ravel())
-
-    # ONE kernel call — entire optimization
-    pos_out, energy_out, _ = mmff_optimize_metal_fused(
-        idx_buf, param_buf, all_meta, dispatch, pos_offsets,
-        pos_flat, total_confs, total_padded,
+    pb = _padded_batch(mol_specs)
+    total_coords = pb.total_confs * pb.max_dim
+    positions, energies, gradients = mmff_optimize_metal_fused(
+        *pb.kernel_args, mx.array(pb.pos.ravel()), pb.total_confs, total_coords,
         max_iters=max_iters, max_step=max_step, grad_lr=grad_lr,
     )
-    mx.eval(pos_out, energy_out)
-
-    pos_out_np = np.array(pos_out).reshape(total_confs, max_dim)
-    e_np = np.array(energy_out)
-
-    # Unpack results per molecule and write back to RDKit
-    results: list[MetalBatchResult] = []
-    conf_cursor = 0
-    for m_idx, mol in enumerate(mols):
-        C = conf_counts[m_idx]
-        n_atoms = mol.GetNumAtoms()
-
-        mol_pos = pos_out_np[
-            conf_cursor : conf_cursor + C, : n_atoms * 3
-        ].reshape(C, n_atoms, 3)
-        mol_e = e_np[conf_cursor : conf_cursor + C]
-
-        for k, cid in enumerate(all_conf_ids[m_idx]):
-            conf = mol.GetConformer(cid)
-            for a in range(n_atoms):
-                conf.SetAtomPosition(
-                    a, mol_pos[k, a].astype(float).tolist()
-                )
-
-        results.append(
-            MetalBatchResult(
-                energies=mol_e,
-                positions=mol_pos,
-                grad_norms=mol_e * 0,  # not tracked in fused kernel
-                n_iters=max_iters,
-                n_conformers=C,
-            )
-        )
-        conf_cursor += C
-
-    return MultiMolResult(mol_results=results)
+    mx.eval(positions, energies, gradients)
+    atom_gradients = np.asarray(gradients).reshape(pb.total_confs, pb.max_dim // 3, 3)
+    gradient_norms = np.linalg.norm(atom_gradients, axis=-1).max(axis=1)
+    return _write_back(
+        pb, np.asarray(positions).reshape(pb.pos.shape), np.asarray(energies),
+        gradient_norms, max_iters, None, None,
+    )
