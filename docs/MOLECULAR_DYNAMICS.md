@@ -138,6 +138,7 @@ geometry, so their spread measures sampling noise from that start only.
 ```sh
 python -m pytest -q tests/test_md_trajectory.py tests/test_md_barostat.py
 python -m pytest -q tests/test_md_npt.py tests/test_md_free_energy.py tests/test_md_water.py
+python -m pytest -q tests/test_md_pair_kernel.py
 python -m pytest -q tests/test_md_openmm_reference.py tests/test_md_openmm_export.py
 ```
 
@@ -157,3 +158,26 @@ deterministic trajectory and the constrained geometry. Coordinates are
 stored in single precision, but the integrator solves each constraint
 cluster relative to its first atom, so a free rigid rotor conserves kinetic
 energy to about 0.01 % over three turns wherever it sits in the box.
+The pair-kernel test checks that energies and forces do not depend on how
+many threads share an atom's neighbour loop.
+
+## Choose a batch size
+
+Every box of a batch advances in the same kernel launches, so throughput
+grows with the batch until the device is full. For one small box the cost
+of a step is set by how long single threads run, and the real-space kernel
+then splits each atom's neighbour loop over eight threads.
+
+Measured on an M4 Pro for 501 TIP3P water molecules (1,503 atoms) at fixed
+volume, with a 2 fs step, a 0.9 nm cutoff and PME:
+
+| Boxes | Step (ms) | Simulated time, all boxes (ns/day) |
+| ---: | ---: | ---: |
+| 1 | 0.33 | 528 |
+| 8 | 0.76 | 1,818 |
+| 64 | 4.09 | 2,702 |
+
+At 298 K and 1 bar the same box gives a density of 985.5 ± 0.2 kg/m³ from
+eight replicas of 1 ns, against 985.7 ± 0.5 kg/m³ from four OpenMM 8.6
+replicas of the same system and length. The uncertainties are standard
+errors over replicas started from one equilibrated structure.

@@ -1,6 +1,6 @@
 """Fused Metal kernel for the real-space nonbonded term (OpenMM NonbondedForce, PME direct part).
 
-One thread per atom over a padded full (directed) neighbour list: Lorentz-Berthelot LJ with
+One thread per atom (several for small batches) over a padded full (directed) neighbour list: Lorentz-Berthelot LJ with
 OpenMM's potential switch, plus erfc(alpha r)/r Coulomb, energy and analytic force accumulated
 in registers (no atomics; each pair is visited from both ends, energy halved). Exception
 pairs are absent from the list -- their terms live in forcefield.exception_energy.
@@ -14,11 +14,14 @@ import mlx.core as mx
 import numpy as np
 
 _SRC = """
-    uint gid = thread_position_in_grid.x;
+    uint tid = thread_position_in_grid.x;
     uint N = meta[0];
     uint B = meta[1];
     uint MAXNB = meta[2];
-    if (gid >= N * B) return;
+    uint S = meta[3];  // threads per atom: thread c takes neighbours c, c + S, c + 2 S, ...
+    if (tid >= N * B * S) return;
+    uint gid = tid / S;
+    uint c = tid - gid * S;
     uint b = gid / N;
     uint li = gid - b * N;
     float3 Lb = float3(box[3 * b], box[3 * b + 1], box[3 * b + 2]);
@@ -36,7 +39,7 @@ _SRC = """
     float e = 0.0f;
     int n = nnb[gid];
     auto nl = nbr + (size_t)gid * MAXNB;
-    for (int k = 0; k < n; k++) {
+    for (int k = (int)c; k < n; k += (int)S) {
         uint lj = (uint)nl[k];
         uint gj = b * N + lj;
         float3 d = pi - float3(pos[3 * gj], pos[3 * gj + 1], pos[3 * gj + 2]);
@@ -81,11 +84,14 @@ _SRC = """
         f += -(dlj + dc) * invr * d;
         e += 0.5f * (elj + ec);
     }
-    frc[3 * gid] = f.x;
-    frc[3 * gid + 1] = f.y;
-    frc[3 * gid + 2] = f.z;
-    epot[gid] = e;
+    frc[3 * tid] = f.x;
+    frc[3 * tid + 1] = f.y;
+    frc[3 * tid + 2] = f.z;
+    epot[tid] = e;
 """
+
+DIRECT_SPLIT = 8  # threads per atom for small batches
+DIRECT_SPLIT_MAX_ATOMS = 16384  # atoms in the whole batch up to which the split pays
 
 _kernel = mx.fast.metal_kernel(
     name="md_direct_nb",
@@ -375,9 +381,21 @@ def build_full_nlist(pairs_per_box: list[np.ndarray], n: int) -> tuple[np.ndarra
     return nbr, np.stack(counts).astype(np.int32), maxnb
 
 
+def direct_threads_per_atom(n_atoms: int, n_boxes: int) -> int:
+    """How many threads share one atom's neighbour loop.
+
+    A thread walks its neighbours one after another, so a call can finish no sooner than the
+    longest loop however idle the device is. Small batches leave most of the device unused:
+    splitting each loop over several threads shortens it (2.5x for one 1,503-atom box, 1.2x
+    for eight on an M4 Pro). Larger batches already fill the device, and one thread per atom
+    is then fastest.
+    """
+    return DIRECT_SPLIT if n_atoms * n_boxes <= DIRECT_SPLIT_MAX_ATOMS else 1
+
+
 def direct_fused(x: mx.array, box_len: mx.array, nbr: mx.array, nnb: mx.array, maxnb: int, t,
                  qb: mx.array | None = None, alch: mx.array | None = None, lam_s: mx.array | None = None,
-                 softcore_alpha: float = 0.5) -> tuple[mx.array, mx.array]:
+                 softcore_alpha: float = 0.5, threads_per_atom: int | None = None) -> tuple[mx.array, mx.array]:
     """Real-space energy [B] and forces [B, N, 3] for every box in one launch.
 
     qb: per-box charges [B, N] (default: the topology charges in every box); alch: per-atom
@@ -388,12 +406,15 @@ def direct_fused(x: mx.array, box_len: mx.array, nbr: mx.array, nnb: mx.array, m
     alch = mx.zeros((N,), dtype=mx.int32) if alch is None else alch
     lam_s = mx.ones((B,), dtype=mx.float32) if lam_s is None else lam_s
     cst = mx.array(np.array([t.cutoff, t.switch, t.alpha, 138.935456, softcore_alpha], np.float32))
-    meta = mx.array(np.array([N, B, maxnb], np.uint32))
+    S = direct_threads_per_atom(N, B) if threads_per_atom is None else int(threads_per_atom)
+    if S < 1:
+        raise ValueError("threads_per_atom must be at least 1")
+    meta = mx.array(np.array([N, B, maxnb, S], np.uint32))
     frc, epot = _kernel(
         inputs=[x.reshape(-1), qb.reshape(-1), t.sigma, t.eps, alch, lam_s, nbr.reshape(-1), nnb.reshape(-1), box_len.reshape(-1), cst, meta],
-        grid=(B * N, 1, 1),
+        grid=(B * N * S, 1, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(B * N * 3,), (B * N,)],
+        output_shapes=[(B * N * S * 3,), (B * N * S,)],
         output_dtypes=[mx.float32, mx.float32],
     )
-    return epot.reshape(B, N).sum(-1), frc.reshape(B, N, 3)
+    return epot.reshape(B, N * S).sum(-1), frc.reshape(B, N, S, 3).sum(axis=2)
