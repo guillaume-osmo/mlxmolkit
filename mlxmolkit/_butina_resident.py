@@ -260,6 +260,105 @@ if (lane == 0) cluster_count[0] = cluster;
     )
 
 
+@lru_cache(maxsize=1)
+def _static_wave_kernel():
+    return mx.fast.metal_kernel(
+        name="butina_resident_static_wave",
+        input_names=["graph", "degrees", "state"],
+        output_names=["updated"],
+        source="""
+uint lane = thread_position_in_threadgroup.x;
+uint row = threadgroup_position_in_grid.x;
+if (state[row] >= 0) {
+    if (lane == 0) updated[row] = state[row];
+    return;
+}
+uint stride = graph_shape[1];
+// A row only depends on neighbors that precede it in RDKit order.
+int degree = degrees[row];
+bool reject = false;
+bool wait = false;
+for (uint word = lane; word < stride && !reject; word += 32) {
+    uint bits = graph[(size_t)row * stride + word];
+    while (bits) {
+        uint adjacent = 32u * word + ctz(bits);
+        bits &= bits - 1u;
+        int adj_degree = degrees[adjacent];
+        if (adj_degree > degree || (adj_degree == degree && adjacent > row)) {
+            reject |= state[adjacent] == 1;
+            wait |= state[adjacent] == -1;
+        }
+    }
+}
+reject = simd_any(reject);
+wait = simd_any(wait);
+if (lane == 0) updated[row] = reject ? 0 : (wait ? -1 : 1);
+""",
+    )
+
+
+@lru_cache(maxsize=1)
+def _static_owner_kernel():
+    return mx.fast.metal_kernel(
+        name="butina_resident_static_owners",
+        input_names=["graph", "degrees", "state"],
+        output_names=["owners"],
+        source="""
+uint lane = thread_position_in_threadgroup.x;
+uint row = threadgroup_position_in_grid.x;
+if (state[row] == 1) {
+    if (lane == 0) owners[row] = row;
+    return;
+}
+// Wave completion order can differ from centroid priority order.
+uint stride = graph_shape[1];
+ulong best = 0;
+for (uint word = lane; word < stride; word += 32) {
+    uint bits = graph[(size_t)row * stride + word];
+    while (bits) {
+        uint adjacent = 32u * word + ctz(bits);
+        bits &= bits - 1u;
+        if (state[adjacent] == 1) {
+            best = max(best, (ulong(degrees[adjacent] + 1) << 32) | adjacent);
+        }
+    }
+}
+uint max_degree = simd_max(uint(best >> 32));
+uint chosen = simd_max((best >> 32) == max_degree ? uint(best) : 0);
+if (lane == 0) owners[row] = chosen;
+""",
+    )
+
+
+def _assign_static_waves(graph: mx.array, degrees: mx.array) -> ButinaDeviceResult | None:
+    n = graph.shape[0]
+    launch = dict(
+        grid=(32 * n, 1, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(n,)], output_dtypes=[mx.int32], stream=mx.gpu,
+    )
+    wave = _static_wave_kernel()
+    # State is unresolved (-1), excluded (0) or selected as a centroid (1).
+    state = mx.full((n,), -1, dtype=mx.int32)
+    # Keep launch overhead bounded when a long priority chain resolves only
+    # one vertex per sweep. The caller can reuse the same graph to finish.
+    for _ in range(6):
+        for _ in range(4):
+            state = wave(inputs=[graph, degrees, state], **launch)[0]
+        if not mx.any(state < 0).item():
+            break
+    else:
+        return None
+
+    owner = _static_owner_kernel()(inputs=[graph, degrees, state], **launch)[0]
+    selected = state == 1
+    keys = ((degrees.astype(mx.int64) + 1) << 32) | mx.arange(n, dtype=mx.int64)
+    order = mx.argsort(-mx.where(selected, keys, 0)).astype(mx.int32)
+    rank = mx.argsort(order).astype(mx.int32)
+    count = mx.sum(selected.astype(mx.int32))
+    centroids = mx.where(mx.arange(n, dtype=mx.int32) < count, order, -1)
+    return ButinaDeviceResult(rank[owner], centroids, count)
+
+
 def butina_tanimoto_resident(
     fingerprints, cutoff: float, *, reordering: bool = True, max_graph_bytes: int = 128 << 20,
 ) -> ButinaDeviceResult:
@@ -267,6 +366,8 @@ def butina_tanimoto_resident(
 
     The packed adjacency graph needs 4*N*ceil(N/32) bytes. The explicit
     byte limit is checked before dispatch. A uint32 MLX input stays resident.
+    Large graphs with reordering=False resolve fixed centroid priorities
+    in parallel before assigning each row to its highest-priority centroid.
     """
     cutoff = float(cutoff)
     if not np.isfinite(cutoff):
@@ -307,6 +408,11 @@ def butina_tanimoto_resident(
         inputs=[graph], grid=(32 * n, 1, 1), threadgroup=(32, 1, 1),
         output_shapes=[(n,)], output_dtypes=[mx.int32], stream=mx.gpu,
     )[0]
+    if not reordering and n >= 4096:
+        result = _assign_static_waves(graph, degrees)
+        if result is not None:
+            return result
+
     # A larger single group partitions the candidate scan and active words
     # among more lanes. Keep the smaller group for short scans.
     if n >= 20_000:
