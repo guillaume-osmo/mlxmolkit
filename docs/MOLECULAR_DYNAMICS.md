@@ -54,8 +54,9 @@ Langevin random stream.
 
 Use zero-based atom indices. Empty index arrays must retain their column
 count. Prepare the parameterized system and any required solvent before
-running NVT. Constraints use the engine's X–H cluster layout, and starting
-positions should already satisfy them. Choose a timestep appropriate to
+running NVT. Constraints use the engine's cluster layout (a heavy atom with
+its hydrogens, or a rigid three-site molecule), and starting positions
+should already satisfy them. Choose a timestep appropriate to
 the topology and constraint setup.
 
 ## Export a system from OpenMM
@@ -79,8 +80,9 @@ python -m mlxmolkit.md.openmm_export system.xml state.xml prepared_system.npz
 Supported forces are harmonic bonds and angles, periodic torsions and one
 PME `NonbondedForce` in an orthorhombic box. Barostats and centre-of-mass
 removers are dropped. Constraints must form groups of one heavy atom and its
-hydrogens; a rigid three-site water model, which also constrains the H–H
-distance, is not supported.
+hydrogens, or rigid three-site molecules such as TIP3P, SPC/E and OPC3
+water, where the two O–H bonds and the H–H distance are all fixed. Water
+models with virtual sites (four- and five-site models) are not supported.
 
 ## Sample at constant pressure
 
@@ -135,7 +137,7 @@ geometry, so their spread measures sampling noise from that start only.
 
 ```sh
 python -m pytest -q tests/test_md_trajectory.py tests/test_md_barostat.py
-python -m pytest -q tests/test_md_npt.py tests/test_md_free_energy.py
+python -m pytest -q tests/test_md_npt.py tests/test_md_free_energy.py tests/test_md_water.py
 python -m pytest -q tests/test_md_openmm_reference.py tests/test_md_openmm_export.py
 ```
 
@@ -149,3 +151,8 @@ free energies with MBAR and check the exchange acceptance rule. The export
 test rebuilds an OpenMM system holding every supported term, including a
 torsion whose phase is neither 0 nor π, and compares energies, forces and
 dispersion corrections.
+The water tests hold a rigid three-site molecule through thermostatted and
+free rotation, and compare a TIP3P box with OpenMM: energy, forces, a short
+deterministic trajectory and the constrained geometry. Coordinates are
+stored in single precision, so a free rigid rotor conserves kinetic energy
+to about 0.1 % over three turns where double precision reaches 0.001 %.

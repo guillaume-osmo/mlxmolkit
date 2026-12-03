@@ -3,8 +3,9 @@
 Per step (OpenMM's LangevinMiddleIntegrator):
   v += dt F/m;  x' = x + dt/2 v;  v = a v + sqrt(1 - a^2) sqrt(kT/m) R;  x'' = x' + dt/2 v;
   SHAKE(x'' | reference x);  v = (x''_constrained - x) / dt
-Constraints are solved per cluster (a heavy atom and its hydrogens -- OpenFF constrains X-H
-bonds only), one GPU thread per cluster, iterated SHAKE.
+Constraints are solved per cluster, one GPU thread per cluster, iterated SHAKE. A cluster is a
+heavy atom and its hydrogens (X-H bonds), or a rigid three-site water: the two O-H bonds plus
+the H-H distance.
 The neighbour list is rebuilt every `nlist_every` steps on the GPU (all pairs within
 cutoff + skin by minimum image, exceptions excluded): for ~3 nm boxes the cell grid is
 2x2x2, so all-pairs costs the same as cells and is simpler.
@@ -71,6 +72,7 @@ _SHAKE_SRC = """
         imh[k] = inv_m[ha[k]];
     }
     float imc = inv_m[center];
+    float hh2 = cl_hh[c] * cl_hh[c];  // 0 unless the two partners are constrained to each other
     for (uint it = 0; it < ITERS; it++) {
         for (int k = 0; k < nh; k++) {
             float3 s = rh[k] - rc;
@@ -79,6 +81,14 @@ _SHAKE_SRC = """
             float g = diff / (2.0f * dot(s, so) * (imc + imh[k]));
             rh[k] += g * imh[k] * so;
             rc -= g * imc * so;
+        }
+        if (hh2 > 0.0f) {
+            float3 s = rh[1] - rh[0];
+            float3 so = oh[1] - oh[0];
+            float diff = hh2 - dot(s, s);
+            float g = diff / (2.0f * dot(s, so) * (imh[0] + imh[1]));
+            rh[1] += g * imh[1] * so;
+            rh[0] -= g * imh[0] * so;
         }
     }
     xout[3 * (off + center)] = rc.x; xout[3 * (off + center) + 1] = rc.y; xout[3 * (off + center) + 2] = rc.z;
@@ -91,7 +101,7 @@ _SHAKE_SRC = """
 _nlist_k = mx.fast.metal_kernel(name="md_nlist_allpairs", input_names=["pos", "box", "excl", "nexcl", "rl", "meta"],
                                 output_names=["nbr", "nnb", "overflow"], source=_NLIST_SRC)
 _shake_k = mx.fast.metal_kernel(name="md_shake_clusters",
-                                input_names=["xnew", "xref", "inv_m", "cl_center", "cl_n", "cl_h", "cl_d", "meta"],
+                                input_names=["xnew", "xref", "inv_m", "cl_center", "cl_n", "cl_h", "cl_d", "cl_hh", "meta"],
                                 output_names=["xout"], source=_SHAKE_SRC)
 
 _RATTLE_V_SRC = """
@@ -122,6 +132,12 @@ _RATTLE_V_SRC = """
             vh[k] -= g * imh[k] * s;
             vc += g * imc * s;
         }
+        if (cl_hh[c] > 0.0f) {
+            float3 s = rh[1] - rh[0];
+            float g = dot(s, vh[1] - vh[0]) / (dot(s, s) * (imh[0] + imh[1]));
+            vh[1] -= g * imh[1] * s;
+            vh[0] += g * imh[0] * s;
+        }
     }
     vout[3 * ac] = vc.x; vout[3 * ac + 1] = vc.y; vout[3 * ac + 2] = vc.z;
     for (int k = 0; k < nh; k++) {
@@ -130,7 +146,7 @@ _RATTLE_V_SRC = """
     }
 """
 _rattle_k = mx.fast.metal_kernel(name="md_rattle_velocities",
-                                 input_names=["x", "v", "inv_m", "cl_center", "cl_n", "cl_h", "meta"],
+                                 input_names=["x", "v", "inv_m", "cl_center", "cl_n", "cl_h", "cl_hh", "meta"],
                                  output_names=["vout"], source=_RATTLE_V_SRC)
 
 
@@ -159,13 +175,36 @@ class Dynamics:
         for i, e in enumerate(ex):
             excl[i, : len(e)] = e
         self.excl, self.nexcl, self.maxex = mx.array(excl.reshape(-1)), mx.array(np.array([len(e) for e in ex], np.int32)), maxex
-        # constraint clusters (heavy atom + its H)
-        cons = np.asarray(d["constraints"])
-        clusters: dict[int, list[tuple[int, float]]] = {}
+        # constraint clusters: a heavy atom + its H, or a rigid three-site water
+        cons = np.asarray(d["constraints"], np.float64).reshape(-1, 3)
+        pair_dist: dict[tuple[int, int], float] = {}
+        linked: dict[int, set[int]] = {}
         for i, j, dist in cons:
             i, j = int(i), int(j)
-            if not (0 <= i < n and 0 <= j < n and np.isfinite(dist) and dist > 0):
+            if not (0 <= i < n and 0 <= j < n and i != j and np.isfinite(dist) and dist > 0):
                 raise ValueError("constraints must name valid atoms and finite positive distances")
+            pair_dist[(min(i, j), max(i, j))] = float(dist)
+            linked.setdefault(i, set()).add(j)
+            linked.setdefault(j, set()).add(i)
+        clusters: dict[int, list[tuple[int, float]]] = {}
+        triangle_dist: dict[int, float] = {}
+        in_triangle: set[int] = set()
+        for a in sorted(linked):
+            # three atoms constrained to each other and to nothing else
+            if a in in_triangle or len(linked[a]) != 2:
+                continue
+            b, c = sorted(linked[a])
+            if linked[b] != {a, c} or linked[c] != {a, b}:
+                continue
+            atoms = sorted((a, b, c), key=lambda k: (-m[k], k))
+            centre, h1, h2 = atoms[0], *sorted(atoms[1:])
+            clusters[centre] = [(h, pair_dist[(min(centre, h), max(centre, h))]) for h in (h1, h2)]
+            triangle_dist[centre] = pair_dist[(h1, h2)]
+            in_triangle.update(atoms)
+        for i, j, dist in cons:
+            i, j = int(i), int(j)
+            if i in in_triangle:
+                continue
             heavy, h = (i, j) if m[i] > m[j] else (j, i)
             clusters.setdefault(heavy, []).append((h, float(dist)))
         if max((len(v) for v in clusters.values()), default=0) > 4:
@@ -174,7 +213,7 @@ class Dynamics:
         for partners in clusters.values():
             for partner, _ in partners:
                 if partner in used_atoms:
-                    raise ValueError("SHAKE requires disjoint X-H constraint clusters")
+                    raise ValueError("SHAKE requires disjoint X-H constraint clusters or rigid three-site molecules")
                 used_atoms.add(partner)
         cen = np.array(sorted(clusters), np.int32)
         cl_h = np.full((len(cen), 4), -1, np.int32)
@@ -184,6 +223,8 @@ class Dynamics:
                 cl_h[c, k], cl_d[c, k] = h, dist
         self.n_constraints = len(cons)
         self.cl = (mx.array(cen), mx.array(np.array([len(clusters[int(a)]) for a in cen], np.int32)), mx.array(cl_h.reshape(-1)), mx.array(cl_d.reshape(-1)), len(cen))
+        # distance between a cluster's two partners when they are constrained to each other, else 0
+        self.cl_hh = mx.array(np.array([triangle_dist.get(int(a), 0.0) for a in cen], np.float32))
         cmask = np.zeros(n, bool)
         cmask[cen] = True
         cmask[cl_h[cl_h >= 0]] = True
@@ -211,18 +252,18 @@ class Dynamics:
         if not C:
             return xnew
         meta = mx.array(np.array([C, B, N, self.shake_iters], np.uint32))
-        (xo,) = _shake_k(inputs=[xnew.reshape(-1), xref.reshape(-1), self.inv_m, cen, cn, ch, cd, meta], grid=(C * B, 1, 1), threadgroup=(256, 1, 1),
+        (xo,) = _shake_k(inputs=[xnew.reshape(-1), xref.reshape(-1), self.inv_m, cen, cn, ch, cd, self.cl_hh, meta], grid=(C * B, 1, 1), threadgroup=(256, 1, 1),
                          output_shapes=[(B * N * 3,)], output_dtypes=[mx.float32], init_value=0.0)
         return mx.where(self.cmask, xo.reshape(B, N, 3), xnew)  # atoms in no cluster keep xnew
 
     def rattle_v(self, x, v):
-        """Remove velocity components along the X-H constraints (RATTLE velocity stage)."""
+        """Remove velocity components along the constraints (RATTLE velocity stage)."""
         B, N = x.shape[0], x.shape[1]
         cen, cn, ch, cd, C = self.cl
         if not C:
             return v
         meta = mx.array(np.array([C, B, N, self.shake_iters], np.uint32))
-        (vo,) = _rattle_k(inputs=[x.reshape(-1), v.reshape(-1), self.inv_m, cen, cn, ch, meta], grid=(C * B, 1, 1), threadgroup=(256, 1, 1),
+        (vo,) = _rattle_k(inputs=[x.reshape(-1), v.reshape(-1), self.inv_m, cen, cn, ch, self.cl_hh, meta], grid=(C * B, 1, 1), threadgroup=(256, 1, 1),
                           output_shapes=[(B * N * 3,)], output_dtypes=[mx.float32], init_value=0.0)
         return mx.where(self.cmask, vo.reshape(B, N, 3), v)
 
