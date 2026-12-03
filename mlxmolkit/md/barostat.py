@@ -86,6 +86,11 @@ class MonteCarloBarostat:
             self.scale = 0.01 * vol
         dv = self.scale * 2.0 * (self.rng.random(B) - 0.5)
         v_new = vol + dv
+        # A trial below zero volume is rejected; this needs fluctuations as large as the volume
+        # itself (a dilute gas), never a liquid.
+        valid = v_new > 0.0
+        dv = np.where(valid, dv, 0.0)
+        v_new = np.where(valid, v_new, vol)
         s = (v_new / vol) ** (1.0 / 3.0)
         s_mx = mx.array(s.astype(np.float32))
         c = self.centres(x, box)[:, self.mol, :]  # [B, N, 3], centre of each atom's molecule
@@ -95,7 +100,7 @@ class MonteCarloBarostat:
         e_n, f_n = self.dyn.forces(x_new, box_new, nbr_n, nnb_n)
         mx.eval(e_n)
         w = (np.asarray(e_n, np.float64) - np.asarray(e, np.float64)) + self.p * dv - self.n_mol * self.kt * np.log(v_new / vol)
-        acc = (w <= 0.0) | (self.rng.random(B) < np.exp(-np.maximum(w, 0.0) / self.kt))
+        acc = valid & ((w <= 0.0) | (self.rng.random(B) < np.exp(-np.maximum(w, 0.0) / self.kt)))
         # OpenMM's step-size adaptation
         self.n_att += 1
         self.n_acc += acc

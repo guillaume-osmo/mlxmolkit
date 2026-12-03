@@ -268,15 +268,13 @@ _TORSION_SRC = _TERM_HEAD + """
     float3 b1 = P(pos, a1) - P(pos, a0), b2 = P(pos, a2) - P(pos, a1), b3 = P(pos, a3) - P(pos, a2);
     float3 n1 = cross(b1, b2), n2 = cross(b2, b3);
     float lb2 = length(b2);
-    // forcefield.bonded_energy uses phi = atan2((n1 x b2/|b2|).n2, n1.n2) = -phi_std (IUPAC)
-    float phi_std = atan2(lb2 * dot(b1, n2), dot(n1, n2));
-    float phi = -phi_std;
+    // IUPAC dihedral, the sign OpenMM uses: it matters whenever the phase is not 0 or pi.
+    float phi = atan2(lb2 * dot(b1, n2), dot(n1, n2));
     float per = prm[3 * m], ph = prm[3 * m + 1], kt = prm[3 * m + 2];
-    float dEdphi = -kt * per * sin(per * phi - ph);
-    float dEdstd = -dEdphi;  // phi = -phi_std
+    float dEdstd = -kt * per * sin(per * phi - ph);
     float nn1 = dot(n1, n1), nn2 = dot(n2, n2);
-    float3 g0 = -(lb2 / nn1) * n1;  // dphi_std / dr0 (Blondel-Karplus)
-    float3 g3 = (lb2 / nn2) * n2;   // dphi_std / dr3
+    float3 g0 = -(lb2 / nn1) * n1;  // dphi / dr0 (Blondel-Karplus)
+    float3 g3 = (lb2 / nn2) * n2;   // dphi / dr3
     float p12 = dot(b1, b2) / (lb2 * lb2), p32 = dot(b3, b2) / (lb2 * lb2);
     // Blondel & Karplus (1996) with F = r0 - r1 = -b1, G = r1 - r2 = -b2, H = r3 - r2 = b3:
     float3 g1 = -(1.0f + p12) * g0 + p32 * g3;
