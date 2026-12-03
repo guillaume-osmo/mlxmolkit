@@ -89,7 +89,7 @@ def run_npt(
         if step % sample_every == 0 or step == steps:
             temperature = dynamics.kinetic_temperature(v)
             mx.eval(x, v, force, energy, lengths, temperature)
-            if overflowed.item():
+            if (overflowed | barostat.overflow).item():
                 raise ValueError(f"neighbor list overflow with maxnb={dynamics.maxnb}; increase maxnb")
             if not (mx.all(mx.isfinite(energy)) & mx.all(mx.isfinite(x))).item():
                 raise FloatingPointError(f"nonfinite energies or positions at MD step {step}")

@@ -8,6 +8,8 @@ A move (OpenMM's reference implementation, isotropic, molecular scaling):
 Step size: 1 % of the volume to start; after >= 10 attempts the scale shrinks by 1.1 below 25 %
 acceptance and grows by 1.1 (capped at 0.3 V) above 75 %, the counters resetting only then.
 Velocities are not scaled (OpenMM does not either).
+The trial energy, the acceptance test and the step-size adaptation are evaluated on the device
+with MLX random numbers: a move never reads anything back to the host.
 The energy U is whatever `dyn.forces` returns for the box (for AlchemicalDynamics, the box's own
 lambda state). In an HREX/MBAR run the P V term is the same for a sample at every state, so it
 cancels from swap probabilities and from MBAR; boxes keep their volumes when states swap.
@@ -61,12 +63,13 @@ class MonteCarloBarostat:
         self.p = pressure_bar * BAR_TO_KJ_MOL_NM3
         self.kt = KB * dyn.T
         self.frequency = frequency
-        self.rng = np.random.default_rng(seed)
+        self.key = mx.random.key(seed)
         self.scale = None
-        self.n_att = np.zeros(dyn.B, np.int64)
-        self.n_acc = np.zeros(dyn.B, np.int64)
+        self.n_att = mx.zeros((dyn.B,), dtype=mx.int32)
+        self.n_acc = mx.zeros((dyn.B,), dtype=mx.int32)
         self.total_att = 0
-        self.total_acc = np.zeros(dyn.B, np.int64)
+        self.total_acc = mx.zeros((dyn.B,), dtype=mx.int32)
+        self.overflow = mx.array(False)  # a neighbour list built by a move ran out of room
 
     def centres(self, x: mx.array, box: mx.array) -> mx.array:
         """Geometric centre of every molecule, [B, M, 3]; min-imaged to the molecule's first atom so a
@@ -77,50 +80,54 @@ class MonteCarloBarostat:
         return x[:, self.first, :] + mx.matmul(self.w, dx)
 
     def step(self, x, box, e, f, nbr, nnb):
-        """One volume move in every box. Returns (x, box, e, f, nbr, nnb, accepted[B])."""
-        B, N = x.shape[0], x.shape[1]
-        mx.eval(box, e)
-        bl = np.asarray(box, np.float64)
-        vol = bl.prod(axis=1)
+        """One volume move in every box. Returns (x, box, e, f, nbr, nnb, accepted[B]).
+
+        The move, its acceptance and the step-size adaptation all stay on the device: nothing is
+        read back, so the surrounding MD loop is not interrupted. The returned neighbour list is
+        rebuilt for the geometry each box keeps.
+        """
+        B = x.shape[0]
+        vol = box[:, 0] * box[:, 1] * box[:, 2]
         if self.scale is None:
             self.scale = 0.01 * vol
-        dv = self.scale * 2.0 * (self.rng.random(B) - 0.5)
-        v_new = vol + dv
+        self.key, k_move, k_accept = mx.random.split(self.key, 3)
+        dv = self.scale * 2.0 * (mx.random.uniform(shape=(B,), key=k_move) - 0.5)
         # A trial below zero volume is rejected; this needs fluctuations as large as the volume
         # itself (a dilute gas), never a liquid.
-        valid = v_new > 0.0
-        dv = np.where(valid, dv, 0.0)
-        v_new = np.where(valid, v_new, vol)
+        valid = vol + dv > 0.0
+        dv = mx.where(valid, dv, 0.0)
+        v_new = vol + dv
         s = (v_new / vol) ** (1.0 / 3.0)
-        s_mx = mx.array(s.astype(np.float32))
         c = self.centres(x, box)[:, self.mol, :]  # [B, N, 3], centre of each atom's molecule
-        x_new = x + (s_mx - 1.0)[:, None, None] * c
-        box_new = mx.array((bl * s[:, None]).astype(np.float32))
-        nbr_n, nnb_n, _ = self.dyn.nlist(x_new, box_new)
+        x_new = x + (s - 1.0)[:, None, None] * c
+        box_new = box * s[:, None]
+        nbr_n, nnb_n, overflow = self.dyn.nlist(x_new, box_new)
         e_n, f_n = self.dyn.forces(x_new, box_new, nbr_n, nnb_n)
-        mx.eval(e_n)
-        w = (np.asarray(e_n, np.float64) - np.asarray(e, np.float64)) + self.p * dv - self.n_mol * self.kt * np.log(v_new / vol)
-        acc = valid & ((w <= 0.0) | (self.rng.random(B) < np.exp(-np.maximum(w, 0.0) / self.kt)))
+        w = (e_n - e) + self.p * dv - self.n_mol * self.kt * mx.log(v_new / vol)
+        metropolis = mx.random.uniform(shape=(B,), key=k_accept) < mx.exp(-mx.maximum(w, 0.0) / self.kt)
+        acc = valid & ((w <= 0.0) | metropolis)
         # OpenMM's step-size adaptation
-        self.n_att += 1
-        self.n_acc += acc
+        n_att = self.n_att + 1
+        n_acc = self.n_acc + acc
+        ready = n_att >= 10
+        low = ready & (n_acc < 0.25 * n_att)
+        high = ready & ~low & (n_acc > 0.75 * n_att)
+        scale = mx.where(low, self.scale / 1.1, self.scale)
+        self.scale = mx.where(high, mx.minimum(scale * 1.1, 0.3 * vol), scale)
+        self.n_att = mx.where(low | high, 0, n_att)
+        self.n_acc = mx.where(low | high, 0, n_acc)
         self.total_att += 1
-        self.total_acc += acc
-        ready = self.n_att >= 10
-        low = ready & (self.n_acc < 0.25 * self.n_att)
-        high = ready & ~low & (self.n_acc > 0.75 * self.n_att)
-        self.scale = np.where(low, self.scale / 1.1, self.scale)
-        self.scale = np.where(high, np.minimum(self.scale * 1.1, 0.3 * vol), self.scale)
-        self.n_att[low | high] = 0
-        self.n_acc[low | high] = 0
-        a = mx.array(acc)
-        x = mx.where(a[:, None, None], x_new, x)
-        box = mx.where(a[:, None], box_new, box)
-        e = mx.where(a, e_n, e)
-        f = mx.where(a[:, None, None], f_n, f)
-        nbr = mx.where(a[:, None], nbr_n.reshape(B, -1), nbr.reshape(B, -1)).reshape(-1)
-        nnb = mx.where(a[:, None], nnb_n.reshape(B, N), nnb.reshape(B, N)).reshape(-1)
+        self.total_acc = self.total_acc + acc
+        x = mx.where(acc[:, None, None], x_new, x)
+        box = mx.where(acc[:, None], box_new, box)
+        e = mx.where(acc, e_n, e)
+        f = mx.where(acc[:, None, None], f_n, f)
+        nbr, nnb, overflow_kept = self.dyn.nlist(x, box)
+        self.overflow = self.overflow | mx.any(overflow) | mx.any(overflow_kept)
+        # Start the bookkeeping now so its graph does not grow from move to move.
+        mx.async_eval(self.scale, self.n_att, self.n_acc, self.total_acc, self.overflow, self.key)
         return x, box, e, f, nbr, nnb, acc
 
     def acceptance(self) -> np.ndarray:
-        return self.total_acc / max(self.total_att, 1)
+        """Fraction of accepted volume moves in every box."""
+        return np.asarray(self.total_acc, np.float64) / max(self.total_att, 1)

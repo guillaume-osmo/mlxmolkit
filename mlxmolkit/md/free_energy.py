@@ -182,7 +182,7 @@ def run_hrex(
                 x, lengths, energy, force, nbr, counts, _ = barostat.step(x, lengths, energy, force, nbr, counts)
             if step % 10 == 9:
                 mx.eval(x, v, force, energy)
-        if overflowed.item():
+        if (overflowed | barostat.overflow).item() if barostat is not None else overflowed.item():
             raise ValueError(f"neighbor list overflow with maxnb={dynamics.maxnb}; increase maxnb")
         u = np.asarray(dynamics.reduced_energies_all_states(x, lengths, nbr, counts, kt), np.float64)
         if not np.all(np.isfinite(u)):
