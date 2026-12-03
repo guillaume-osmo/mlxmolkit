@@ -76,3 +76,70 @@ def test_resident_topk_keeps_exact_thresholds_at_tile_crossover(size):
         expected_scores[:len(order)] = scores[order]
         np.testing.assert_array_equal(actual_indices[0], expected_indices)
         np.testing.assert_array_equal(actual_scores[0], expected_scores)
+
+
+def test_neon_auto_search_returns_exact_rdkit_scores_without_uploading(monkeypatch):
+    pytest.importorskip("mlxmolkit._neon_topk")
+    from rdkit import DataStructs
+
+    rng = np.random.default_rng(763)
+    words = rng.integers(0, 2**32, size=(2057, 32), dtype=np.uint32)
+    words[1200:1203] = words[4]
+    queries = words[[4, 999, 2056]].copy()
+    targets = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in words]
+    query_fps = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in queries]
+    scores = np.array([DataStructs.BulkTanimotoSimilarity(fp, targets) for fp in query_fps])
+    order = np.argsort(-scores, kind="stable", axis=1)[:, :8]
+    expected_scores = np.take_along_axis(scores, order, axis=1)
+    threshold = float(np.nextafter(expected_scores[0, -1], 1.0))
+
+    index = ResidentTanimotoIndex(words)
+    words[:] = 0  # The index snapshots the original NumPy matrix.
+
+    def reject_device_setup():
+        pytest.fail("A small CPU-resident query initialized Metal arrays")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index, "_metal_index", reject_device_setup)
+        actual_scores, actual_ids = index.search(queries, 8)
+        gated_scores, gated_ids = index.search(queries, 8, threshold, backend="neon")
+
+    np.testing.assert_array_equal(actual_scores, expected_scores)
+    np.testing.assert_array_equal(actual_ids, order)
+    eligible = expected_scores >= threshold
+    np.testing.assert_array_equal(gated_scores, np.where(eligible, expected_scores, np.nan))
+    np.testing.assert_array_equal(gated_ids, np.where(eligible, order, -1))
+    metal_scores, metal_ids = index.search(queries, 8, backend="metal")
+    np.testing.assert_array_equal(metal_scores, expected_scores)
+    np.testing.assert_array_equal(metal_ids, order)
+
+
+def test_neon_small_library_pads_and_keeps_empty_score_convention():
+    pytest.importorskip("mlxmolkit._neon_topk")
+    words = np.zeros((3, 32), dtype=np.uint32)
+    words[:, 0] = [1, 0, 3]
+    scores, ids = ResidentTanimotoIndex(words).search(words[1:2], 8, backend="neon")
+    np.testing.assert_array_equal(scores[0, :3], [0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(ids[0, :3], [0, 1, 2])
+    assert np.isnan(scores[:, 3:]).all()
+    assert (ids[:, 3:] == -1).all()
+
+
+@pytest.mark.parametrize(("size", "width", "hits", "query_count"), [
+    (193, 32, 8, 3),
+    (4111, 32, 8, 33),
+    (4111, 64, 32, 33),
+])
+def test_metal_topk_covers_partial_target_and_query_tiles(size, width, hits, query_count):
+    rng = np.random.default_rng(412)
+    words = rng.integers(0, 2**32, size=(size, width), dtype=np.uint32)
+    words[127:130] = words[4]
+    words[-1] = words[4]
+    query_ids = np.r_[4, rng.choice(size, query_count - 1, replace=False)]
+    fps = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in words]
+    reference = np.array([DataStructs.BulkTanimotoSimilarity(fps[i], fps) for i in query_ids])
+    expected_ids = np.argsort(-reference, kind="stable", axis=1)[:, :hits]
+
+    scores, ids = ResidentTanimotoIndex(words).search(words[query_ids], hits, backend="metal")
+    np.testing.assert_array_equal(ids, expected_ids)
+    np.testing.assert_array_equal(scores, np.take_along_axis(reference, expected_ids, axis=1))
