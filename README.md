@@ -65,37 +65,23 @@ e = gfn2_energy(atoms, coords)
 
 ## Read this before you benchmark it
 
-### MMFF on Metal is *not* faster than RDKit at matched accuracy
+### Packed Metal MMFF and RDKit
 
-This is the number the throughput tables do not show, and it decides whether you
-should use this path at all. 50 molecules × 50 conformers, M3 Max, quiet box,
-fresh `Chem.Mol` copies per method:
+For 2,500 identical ETKDG starts on an M3 Max, packed Metal BFGS took
+**300 ms** versus **550 ms** for RDKit on 14 threads. Independent RDKit
+rescoring found **2,441 of 2,500** Metal endpoints within 0.1 kcal/mol of
+RDKit's energy. RDKit reached lower residual gradients.
 
-| Method | ms/conf | vs RDKit 14T | mean abs ΔE | within 0.1 kcal/mol |
-|---|---:|---:|---:|---:|
-| RDKit 1 thread | 1.59 | 0.13× | — | — |
-| **RDKit 14 threads** | **0.20** | 1.00× | 0.0000 | — |
-| FUSED 200 it | **0.16** | **1.22×** | 1.742 | 800/2500 |
-| FUSED 2000 it | 1.24 | 0.16× | 0.073 | 2326/2500 |
-| MULTI 1000 it | 1.36 | 0.15× | **0.015** | **2470/2500** |
-
-**The kernel is fast; the optimizer converges slowly.** At 200 iterations the
-fused path genuinely beats 14-thread RDKit — but it needs ~2000 iterations to
-match RDKit's energies, and cost is linear in iterations. So the throughput win
-is spent on iteration count, and **at matched accuracy Metal is ~6× behind
-RDKit-14T and roughly at parity with single-threaded RDKit.**
-
-The lever is convergence per iteration — line search, preconditioning,
-curvature — not kernel speed. Getting there at 200–500 iterations would beat
-RDKit-14T outright; it is already within 1.22× at 200.
+The [benchmark and reproduction command](docs/BENCHMARKS.md#packed-metal-mmff-vs-rdkit)
+include both accuracy measures and preserve the earlier fused gradient-descent
+results as a separate historical comparison.
 
 ### Three ways to measure this wrong
 
 1. **`mmff_optimize_batch(mol, conf_ids)` batches the conformers of *one*
    molecule** — batch width ~10, which measures kernel dispatch overhead rather
-   than throughput. The real entry points are
-   `mmff_optimize_metal_multi_mol` / `..._fused_multi_mol` in
-   `mmff_metal_optimizer.py`, exercised by the multi-molecule benchmark.
+   than throughput. The packed benchmark calls `mmff_minimize_nk` on all
+   starting conformers in one batch.
 2. **`MMFFOptimizeMoleculeConfs` optimizes in place.** Reusing molecules across
    methods measures "re-converge something already at a minimum", which inflates
    whichever method runs second *and* its apparent accuracy. Always take a fresh

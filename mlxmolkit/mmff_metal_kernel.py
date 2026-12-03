@@ -897,7 +897,7 @@ uint pe_ct = pv_e + nvdw,                       pe_sc = pe_ct + nele;
 // ================================================================
 float E = 0.0f;
 
-for (uint iter = 0u; iter < max_it; iter++) {
+for (uint iter = 0u; ; iter++) {
 
     // Zero gradient scratch
     for (uint i = 0u; i < dim; i++) {
@@ -1072,15 +1072,19 @@ for (uint iter = 0u; iter < max_it; iter++) {
         AG(aj, -f);
     }
 
-    // ---- ENERGY GUARD: revert on energy increase ----
-    if (iter > 0u && E > E_prev + 1.0f) {
-        for (uint i = 0u; i < dim; i++)
+    // Apply the energy guard to the final proposal as well. Restore its
+    // corresponding gradient whenever the returned positions are rolled back.
+    if (iter > 0u && (!isfinite(E) || E > E_prev + 1.0f)) {
+        for (uint i = 0u; i < dim; i++) {
             pos_out[pos_off + i] = prev_pos[pos_off + i];
-        alpha *= 0.5f;
-        alpha = max(alpha, 1e-7f);
+            grad_scratch[pos_off + i] = prev_grad[pos_off + i];
+        }
+        alpha = max(alpha * 0.5f, 1e-7f);
         E = E_prev;
+        if (iter == max_it) break;
         continue;
     }
+    if (iter == max_it) break;
 
     // ---- BARZILAI-BORWEIN step size (iter > 0) ----
     if (iter > 0u) {
@@ -1162,8 +1166,7 @@ def mmff_optimize_metal_fused(
     """
     Full MMFF optimisation in a single Metal kernel launch.
 
-    Uses Barzilai-Borwein spectral step size for near-L-BFGS convergence
-    with zero Python loop overhead.
+    Uses Barzilai-Borwein spectral step sizes with zero Python loop overhead.
 
     Returns:
         (final_positions, final_energies, final_gradients) — flat arrays.

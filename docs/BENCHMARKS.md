@@ -9,7 +9,31 @@ All measurements on Apple M3 Max unless stated.
 
 ---
 
-## MMFF on Metal vs RDKit — the honest comparison
+## Packed Metal MMFF vs RDKit
+
+Seven warm runs on an Apple M3 Max using RDKit 2026.09.2 and MLX 0.32.5.
+Each method starts from a fresh copy of the same 2,500 ETKDG conformers
+(50 input entries × 50 conformers, 9–49 atoms). Metal time includes
+parameter extraction, packing, minimization and coordinate writeback.
+Embedding and independent RDKit rescoring are outside both timings.
+
+| Method | Iteration cap | Median time | Within 0.1 kcal/mol | Mean abs ΔE | Gradient p95 / max |
+|---|---:|---:|---:|---:|---:|
+| RDKit, 14 threads | 1,000 | 550.27 ms | Reference | — | 0.00251 / 0.01028 |
+| Packed Metal BFGS | 500 | 300.29 ms | 2,441 / 2,500 | 0.09888 | 0.06724 / 0.21340 |
+
+Energy differences compare the RDKit MMFF94 energies of both methods' final
+coordinates. The gradient figures summarize each conformer's maximum per-atom
+Euclidean gradient norm in kcal/mol/Å. The packed run took 45% less wall time
+on this fixture and left higher residual gradients.
+
+```sh
+python -m benchmarks.mmff_matched_accuracy --repeats 7
+```
+
+---
+
+## Historical MMFF comparisons
 
 50 molecules × 50 conformers = **2500 conformers**, atoms 9–49 (mean 21), quiet
 box (load 3.0), fresh `Chem.Mol` copies per method. Measured on `main` @
@@ -26,16 +50,11 @@ box (load 3.0), fresh `Chem.Mol` copies per method. Measured on `main` @
 | MULTI 1000 it | 3.39 s | 1.36 | 1.17× | 0.15× | **0.015** | **2470/2500** |
 | MULTI 2000 it | 3.69 s | 1.48 | 1.08× | 0.13× | 0.015 | 2470 |
 
-**Read the two right-hand columns together with the timing.** FUSED at 200
-iterations is the only row that beats RDKit-14T, and it converges 800 of 2500
-conformers. Matching RDKit's energies takes ~2000 iterations, and FUSED cost is
-linear in iterations (0.41 / 0.84 / 1.59 / 3.10 s for 200 / 500 / 1000 / 2000).
-At matched accuracy the Metal path is **~6× behind RDKit-14T** and roughly at
-parity with RDKit single-threaded.
-
-`MULTI` early-exit works — 1000 and 2000 iterations give identical accuracy for
-+0.3 s. `FUSED` scales linearly, so its per-conformer early exit is not firing.
-That is a small, concrete target.
+These measurements used the legacy fused spectral-gradient solver and the
+lockstep multi-molecule optimizer. The legacy fused solver executed a fixed
+number of iteration attempts. At 2,000 iterations, 2,326 of the 2,500 reported
+energies were within 0.1 kcal/mol of RDKit's energies. That historical fused
+kernel could report the energy of the previous geometry after its final update.
 
 ---
 
