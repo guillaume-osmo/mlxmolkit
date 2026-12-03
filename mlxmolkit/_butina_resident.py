@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 import mlx.core as mx
 import numpy as np
 
-from ._butina_dynamic import _assign_dynamic_waves
+from ._butina_dynamic import _EDGES_PER_ROW, _assign_dynamic_waves
 from ._packed import _as_words, _popcounts, _positive_int
 from .butina_device import ButinaDeviceResult
 
+
+_DENSE_PREFIX_CLUSTERS = 64
 
 @lru_cache(maxsize=3)
 def _graph_kernel(fixed_width: int):
@@ -151,23 +154,46 @@ if (lane == 0) degrees[row] = degree;
     )
 
 
-@lru_cache(maxsize=6)
-def _assign_kernel(threads: int, try_waves: bool = False):
+@lru_cache(maxsize=8)
+def _assign_kernel(threads: int, *, mode: Literal["packed", "waves", "prefix", "resume"] = "packed"):
     inputs = ["graph", "initial_degrees", "reorder"]
     use_wave_result = ""
+    max_clusters = "n"
+    initial_labels, initial_centroids, initial_degrees = "-1", "-1", "initial_degrees[i]"
+    initial_active = "~0u >> max(32 * (w + 1) - n, 0)"
+    initial_cluster = "0"
     name = f"butina_resident_assign_{threads}"
-    if try_waves:
+    if mode == "prefix":
+        name += "_prefix"
+        inputs += ["edge_count"]
+        max_clusters = f"(edge_count[0] > {_EDGES_PER_ROW} * n ? min({_DENSE_PREFIX_CLUSTERS}, n) : 0)"
+    if mode == "resume":
+        name += "_resume"
+        inputs += ["prefix_labels", "prefix_centroids", "prefix_degrees", "prefix_active", "prefix_count"]
+        initial_labels = "prefix_labels[i]"
+        initial_centroids = "prefix_centroids[i]"
+        initial_degrees = "prefix_degrees[i]"
+        initial_active = "prefix_active[w]"
+        initial_cluster = "prefix_count[0]"
+    if mode in ("waves", "resume"):
         name += "_dynamic_waves"
         inputs += ["wave_remaining", "wave_labels", "wave_centroids", "wave_count"]
-        use_wave_result = """
-if (wave_remaining[0] == 0) {
-    for (int row = lane; row < n; row += threads) {
-        labels[row] = wave_labels[row];
-        centroids[row] = wave_centroids[row];
-    }
-    if (lane == 0) cluster_count[0] = wave_count[0];
+        offset = "int offset = prefix_count[0];" if mode == "resume" else ""
+        label, centroid, count = "wave_labels[row]", "wave_centroids[row]", "wave_count[0]"
+        if mode == "resume":
+            label = "prefix_labels[row] >= 0 ? prefix_labels[row] : offset + wave_labels[row]"
+            centroid = "row < offset ? prefix_centroids[row] : wave_centroids[row - offset]"
+            count = "offset + wave_count[0]"
+        use_wave_result = f"""
+if (wave_remaining[0] == 0) {{
+    {offset}
+    for (int row = lane; row < n; row += threads) {{
+        labels[row] = {label};
+        centroids[row] = {centroid};
+    }}
+    if (lane == 0) cluster_count[0] = {count};
     return;
-}
+}}
 """
     return mx.fast.metal_kernel(
         name=name,
@@ -187,18 +213,18 @@ threadgroup int winning_degree;
 threadgroup atomic_int member_count;
 threadgroup int singleton_end;
 for (int i = lane; i < n; i += threads) {
-    labels[i] = -1;
-    centroids[i] = -1;
-    degrees[i] = initial_degrees[i];
+    labels[i] = INITIAL_LABEL;
+    centroids[i] = INITIAL_CENTROID;
+    degrees[i] = INITIAL_DEGREE;
 }
 for (int w = lane; w < stride; w += threads) {
-    active_words[w] = ~0u >> max(32 * (w + 1) - n, 0);
+    active_words[w] = INITIAL_ACTIVE;
 }
 threadgroup_barrier(barrier);
-int cluster = 0;
+int cluster = INITIAL_CLUSTER;
 ulong key = 0;
 bool dirty = true;
-while (cluster < n) {
+while (cluster < MAX_CLUSTERS) {
     // Scores only decrease. Keep this lane's best candidate until it
     // is removed or its degree changes.
     if (dirty) {
@@ -299,7 +325,13 @@ while (cluster < n) {
 }
 if (lane == 0) cluster_count[0] = cluster;
 """.replace("constexpr int threads = 256;", f"constexpr int threads = {threads};")
-        .replace("WAVE_RESULT", use_wave_result),
+        .replace("WAVE_RESULT", use_wave_result)
+        .replace("INITIAL_LABEL", initial_labels)
+        .replace("INITIAL_CENTROID", initial_centroids)
+        .replace("INITIAL_DEGREE", initial_degrees)
+        .replace("INITIAL_ACTIVE", initial_active)
+        .replace("INITIAL_CLUSTER", initial_cluster)
+        .replace("MAX_CLUSTERS", max_clusters),
     )
 
 
@@ -361,11 +393,13 @@ def butina_tanimoto_resident(
         threads = 512
     else:
         threads = 256
+    if reordering and 4_096 <= n <= 8_192:
+        return _assign_dynamic_with_prefix(graph, degrees)
     inputs = [graph, degrees, mx.array([reordering], dtype=mx.bool_)]
     if reordering and 4_096 <= n <= 32_768:
         wave, remaining = _assign_dynamic_waves(graph, degrees)
         inputs += [remaining, wave.labels, wave.centroids, wave.cluster_count[None]]
-        assign = _assign_kernel(threads, try_waves=True)
+        assign = _assign_kernel(threads, mode="waves")
     else:
         assign = _assign_kernel(threads)
     labels, centroids, count, *_ = assign(
@@ -373,5 +407,30 @@ def butina_tanimoto_resident(
         grid=(threads, 1, 1), threadgroup=(threads, 1, 1),
         output_shapes=[(n,), (n,), (1,), (n,), (n,), (stride,)],
         output_dtypes=[mx.int32] * 5 + [mx.uint32], stream=mx.gpu,
+    )
+    return ButinaDeviceResult(labels, centroids, count[0])
+
+def _assign_dynamic_with_prefix(graph: mx.array, degrees: mx.array) -> ButinaDeviceResult:
+    # A dense graph can become sparse after assigning its highest-degree
+    # clusters. Keep their exact packed assignment and try waves on the rest.
+    n, stride = graph.shape
+    threads = 512
+    launch = dict(
+        grid=(threads, 1, 1), threadgroup=(threads, 1, 1),
+        output_shapes=[(n,), (n,), (1,), (n,), (n,), (stride,)],
+        output_dtypes=[mx.int32] * 5 + [mx.uint32], stream=mx.gpu,
+    )
+    inputs = [graph, degrees, mx.array([True], dtype=mx.bool_)]
+    edges = mx.sum(degrees, keepdims=True, stream=mx.gpu)
+    prefix_labels, prefix_centroids, prefix_count, live_degrees, _, active = _assign_kernel(threads, mode="prefix")(
+        inputs=[*inputs, edges], **launch,
+    )
+    wave, remaining = _assign_dynamic_waves(graph, live_degrees, prefix=(prefix_labels, active))
+    labels, centroids, count, *_ = _assign_kernel(threads, mode="resume")(
+        inputs=[
+            *inputs, prefix_labels, prefix_centroids, live_degrees, active, prefix_count,
+            remaining, wave.labels, wave.centroids, wave.cluster_count[None],
+        ],
+        **launch,
     )
     return ButinaDeviceResult(labels, centroids, count[0])
