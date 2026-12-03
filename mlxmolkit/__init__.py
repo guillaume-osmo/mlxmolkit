@@ -77,6 +77,14 @@ _LAZY_EXPORTS = {
     "generate_conformers_nk": "mlxmolkit.conformer_pipeline_v2",
     "ConformerResult": "mlxmolkit.conformer_pipeline_v2",
     "PipelineResult": "mlxmolkit.conformer_pipeline_v2",
+    "torsion_fingerprint_deviation_batch": "mlxmolkit.conformer_metrics",
+    "ForcefieldJob": "mlxmolkit.forcefield",
+    "ForcefieldResult": "mlxmolkit.forcefield",
+    "optimize_forcefield_batch": "mlxmolkit.forcefield",
+    "EmbeddedConformers": "mlxmolkit.embedding",
+    "embed_conformers_rdkit": "mlxmolkit.embedding",
+    "conformer_rmsd_matrix_mlx": "mlxmolkit.conformer_metrics",
+    "torsion_fingerprint_deviation": "mlxmolkit.conformer_metrics",
 }
 
 
@@ -117,6 +125,14 @@ __all__ = [
     "generate_conformers_nk",
     "ConformerResult",
     "PipelineResult",
+    "torsion_fingerprint_deviation_batch",
+    "ForcefieldJob",
+    "ForcefieldResult",
+    "optimize_forcefield_batch",
+    "EmbeddedConformers",
+    "embed_conformers_rdkit",
+    "conformer_rmsd_matrix_mlx",
+    "torsion_fingerprint_deviation",
     # Binary-FP clustering
     "tanimoto_matrix_metal_u32",
     "fused_neighbor_list_metal",
