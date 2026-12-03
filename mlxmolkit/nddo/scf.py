@@ -1134,6 +1134,17 @@ def _pm6_heat_corrections(atoms, coords, method) -> float:
             + nhco_dihedral_correction(atoms, coords, dist=dist))
 
 
+def _scf_density_mix(delta: float, has_d: bool, *, warmup: bool) -> float:
+    """Weight of the new density in a damped SCF update."""
+    if warmup:
+        return 0.3 if has_d else 0.5
+    if delta > 0.1:
+        return 0.05 if has_d else 0.4
+    if delta > 0.01:
+        return 0.5
+    return 0.8
+
+
 def nddo_energy(
     atoms: list[int],
     coords: np.ndarray,
@@ -1415,14 +1426,7 @@ def _nddo_energy_at_geometry(
         # a neutral-atom guess oscillating while it is still far away. Applied
         # to a `P_init` warm start it damps a density that is already close,
         # and the measured `delta` below is a better guide from iteration 0.
-        if iteration < 3 and not warm_start:
-            mix = 0.3 if has_d else 0.5
-        elif delta > 0.1:
-            mix = 0.05 if has_d else 0.4  # heavy damping for d-orbital atoms
-        elif delta > 0.01:
-            mix = 0.5
-        else:
-            mix = 0.8  # light damping near convergence
+        mix = _scf_density_mix(delta, has_d, warmup=iteration < 3 and not warm_start)
         P = mix * P_new + (1.0 - mix) * P
 
     # Final Fock with converged density
@@ -1757,6 +1761,8 @@ def nddo_energy_batch(
                           molecular_charges=molecular_charges,
                           method=method)
     MB = batch.max_basis
+    is_pm7 = normalize_method(method) == 'PM7'
+    has_d = np.any(batch.atom_norb > 4, axis=1)
 
     # Initial density: MOPAC-style neutral-atom diagonal guess (matches the
     # single-molecule path; an H_core guess can converge to a wrong root).
@@ -1851,19 +1857,23 @@ def nddo_energy_batch(
                 continue
             P_new = 2.0 * C[:, :nocc] @ C[:, :nocc].T
 
-            # Check convergence
-            dP = np.max(np.abs(P_new - P))
-            if dP < conv_tol:
+            density_change = P_new - P
+            if np.max(np.abs(density_change)) < conv_tol:
                 converged_arr[mol_idx] = True
                 n_iter_arr[mol_idx] = iteration + 1
 
-            # Update density
-            if iteration < 2:
-                P_mixed = 0.5 * P_new + 0.5 * P
+            # Undamped PM7 batch updates can converge to a higher-energy
+            # root. Use the scalar SCF's adaptive mixing based on RMS change.
+            if is_pm7 and not converged_arr[mol_idx]:
+                rms_change = np.sqrt(np.mean(density_change ** 2))
+                mix = _scf_density_mix(rms_change, has_d[mol_idx], warmup=iteration < 3)
+            elif not is_pm7 and iteration < 2:
+                mix = 0.5
             else:
-                P_mixed = P_new
-
-            batch.P[mol_idx, :nb, :nb] = P_mixed
+                mix = 1.0
+            if mix < 1.0:
+                P_new = mix * P_new + (1.0 - mix) * P
+            batch.P[mol_idx, :nb, :nb] = P_new
 
         if verbose and (iteration % 5 == 0 or np.all(converged_arr)):
             n_conv = np.sum(converged_arr)
@@ -1904,7 +1914,7 @@ def nddo_energy_batch(
             atoms, batch.coords_list[mol_idx], method)
         eheat += correction
         E_hof = E_binding + eheat / EV_TO_KCAL
-        if normalize_method(method) == 'PM7':
+        if is_pm7:
             E_total += correction / EV_TO_KCAL
 
         # Eigenvalues
