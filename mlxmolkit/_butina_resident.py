@@ -71,11 +71,28 @@ for (uint chunk_offset = 0; chunk_offset < width; chunk_offset += chunk_width) {
         right_tile[word][mol] = b_row < n ? words[(size_t)b_row * width + chunk_offset + word] : 0;
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint sub = 0; sub < batch; ++sub) {{
-        if (possible[sub]) {{
+    if (chunk_width == 32) {{
+        // Reuse each right-hand word across the four rows in this lane.
+        // The exact pair filter still applies when emitting the packed mask.
+        bool any_possible = false;
+        #pragma unroll
+        for (uint sub = 0; sub < batch; ++sub) any_possible |= possible[sub];
+        if (simd_any(any_possible)) {{
             for (uint k = 0; k < length; ++k) {{
-                common[sub] += popcount(left_tile[y + sub * y_lanes][k] & right_tile[k][x]);
+                uint right = right_tile[k][x];
+                #pragma unroll
+                for (uint sub = 0; sub < batch; ++sub) {{
+                    common[sub] += popcount(left_tile[y + sub * y_lanes][k] & right);
+                }}
+            }}
+        }}
+    }} else {{
+        #pragma unroll
+        for (uint sub = 0; sub < batch; ++sub) {{
+            if (possible[sub]) {{
+                for (uint k = 0; k < length; ++k) {{
+                    common[sub] += popcount(left_tile[y + sub * y_lanes][k] & right_tile[k][x]);
+                }}
             }}
         }}
     }}
@@ -95,11 +112,18 @@ for (uint sub = 0; sub < batch; ++sub) {{
 if (row_word != col_word) {{
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (y == 0) {{
-        // This threadgroup owns both graph blocks, including the
-        // complete mirrored word written by each lane.
-        uint mirrored = 0;
+        // Transpose the 32x32 mask by exchanging one row/column index bit
+        // per SIMD shuffle before writing the mirrored block.
+        uint mirrored = rows[x];
+        constexpr uint masks[] = {{0x55555555u, 0x33333333u, 0x0f0f0f0fu, 0x00ff00ffu, 0x0000ffffu}};
         #pragma unroll
-        for (uint i = 0; i < 32; ++i) mirrored |= ((rows[i] >> x) & 1u) << i;
+        for (uint bit = 0; bit < 5; ++bit) {{
+            uint shift = 1u << bit;
+            uint mask = masks[bit];
+            uint partner = simd_shuffle_xor(mirrored, ushort(shift));
+            if (x & shift) mirrored = (mirrored & ~mask) | ((partner & ~mask) >> shift);
+            else mirrored = (mirrored & mask) | ((partner & mask) << shift);
+        }}
         if (col < n) graph[(size_t)col * stride + row_word] = mirrored;
     }}
 }}

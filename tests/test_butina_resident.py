@@ -8,7 +8,7 @@ from mlxmolkit import butina_tanimoto_resident
 
 
 @pytest.mark.parametrize("reordering", [True, False])
-@pytest.mark.parametrize("width", [1, 32, 67])
+@pytest.mark.parametrize("width", [1, 32, 64, 67])
 def test_resident_butina_matches_rdkit_at_cutoff_boundaries(reordering, width):
     rng = np.random.default_rng(463)
     words = rng.integers(0, 2**32, size=(129, width), dtype=np.uint32)
@@ -16,6 +16,7 @@ def test_resident_butina_matches_rdkit_at_cutoff_boundaries(reordering, width):
     words[0, 0] = 1
     words[7, 0] = 3
     words[8] = words[0]
+    words[35, 0] = 15
     raw = words.view(np.uint8)
     fps = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in raw]
     distances = np.array([
@@ -23,7 +24,7 @@ def test_resident_butina_matches_rdkit_at_cutoff_boundaries(reordering, width):
     ])
     np.fill_diagonal(distances, 0.0)
     packed = mx.array(words)
-    for cutoff in (0, 0.35, 0.5, np.nextafter(0.5, 1.0), 1):
+    for cutoff in (0, 0.25, 1 - np.nextafter(0.75, 0), 0.35, 0.5, np.nextafter(0.5, 1.0), 1):
         expected = Butina.ClusterData(
             distances, len(fps), 1 - cutoff, isDistData=True, reordering=reordering,
         )
