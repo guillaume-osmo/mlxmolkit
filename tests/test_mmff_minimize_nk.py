@@ -182,3 +182,39 @@ def test_ibuprofen_pipeline_matches_rdkit_mmff_from_identical_starts(tag, hand):
     for cid in range(count):
         rmsd, _, _ = rdMolAlign.GetBestAlignmentTransform(probe_heavy, ref_heavy, cid, cid)
         assert rmsd < 0.025
+
+
+def test_packed_mmff_keeps_torsion_gradient_when_cosine_rounds_to_one():
+    from mlxmolkit.mmff_minimize import _MSL_HEADER
+
+    # Both nearly planar geometries have a cosine that rounds to ±1 in float32.
+    # For V2=20 and V1=V3=0 the exact energy is 20 * z² / (1 + z²).
+    z = 1e-4
+    positions = np.asarray([
+        [(0, 1, 0), (0, 0, 0), (1, 0, 0), (1, 1, z)],
+        [(0, 1, 0), (0, 0, 0), (1, 0, 0), (1, -1, -z)],
+        [(0, 1, 0), (0, 0, 0), (1, 0, 0), (1, 1, 0)],
+    ], dtype=np.float32)
+    kernel = mx.fast.metal_kernel(
+        name="mmff_test_nearly_planar_torsion",
+        header=_MSL_HEADER,
+        input_names=["positions"],
+        output_names=["serial", "gather"],
+        source="""
+int base = 4 * int(thread_position_in_grid.x);
+for (int i = 0; i < 12; ++i) serial[3 * base + i] = 0.0f;
+torsion_g(positions, serial, base, base + 1, base + 2, base + 3, 0.0f, 20.0f, 0.0f);
+for (int role = 0; role < 4; ++role) {
+    float acc[3] = {0.0f, 0.0f, 0.0f};
+    torsion_g_role(positions, acc, role, base, base + 1, base + 2, base + 3, 0.0f, 20.0f, 0.0f);
+    for (int axis = 0; axis < 3; ++axis) gather[3 * (base + role) + axis] = acc[axis];
+}
+""",
+    )
+    serial, gather = kernel(
+        inputs=[mx.array(positions)], grid=(3, 1, 1), threadgroup=(3, 1, 1),
+        output_shapes=[positions.shape, positions.shape], output_dtypes=[mx.float32, mx.float32],
+    )
+    expected = 40 * positions[:, 3, 2] / (1 + positions[:, 3, 2] ** 2) ** 2
+    np.testing.assert_allclose(np.asarray(serial)[:, 3, 2], expected, atol=1e-7)
+    np.testing.assert_array_equal(np.asarray(gather), np.asarray(serial))

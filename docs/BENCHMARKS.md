@@ -193,20 +193,20 @@ MMFF94.
 | Molecule | Atoms with H | Median RMSD before MMFF | Median RMSD after MMFF | 90th-percentile RMSD after MMFF |
 |---|---:|---:|---:|---:|
 | Benzene | 12 | 0.008 Å | <0.001 Å | <0.001 Å |
-| Aspirin | 21 | 0.045 Å | <0.001 Å | 0.0015 Å |
-| (R)-Ibuprofen | 33 | 0.107 Å | <0.001 Å | 0.476 Å |
-| (S)-Ibuprofen | 33 | 0.115 Å | <0.001 Å | 0.476 Å |
-| Acetaminophen | 20 | 0.029 Å | <0.001 Å | 0.0082 Å |
+| Aspirin | 21 | 0.045 Å | <0.001 Å | 0.0014 Å |
+| (R)-Ibuprofen | 33 | 0.107 Å | 0.0011 Å | 0.476 Å |
+| (S)-Ibuprofen | 33 | 0.115 Å | 0.0011 Å | 0.476 Å |
+| Acetaminophen | 20 | 0.029 Å | <0.001 Å | 0.0080 Å |
 
 For 120 ibuprofen conformers, both optimisers also started from the identical
 Metal-generated ETKDGv2 coordinates. The largest endpoint differences were
-0.0084 Å heavy-atom RMSD and 0.000203 kcal/mol in RDKit-rescored energy. The
+0.0144 Å heavy-atom RMSD and 0.000916 kcal/mol in RDKit-rescored energy. The
 90th-percentile values above describe overlap between independently sampled
 ensembles.
 
-In the reverse comparison, 90th-percentile RDKit-to-Metal RMSD was 0.422 Å
-for (R)-ibuprofen and 0.460 Å for (S)-ibuprofen. Two independent RDKit ensembles
-with seeds `seed` and `seed + 1` gave 0.422 Å and 0.460 Å at the same precision.
+In the reverse comparison, 90th-percentile RDKit-to-Metal RMSD was 0.42 Å
+for (R)-ibuprofen and 0.46 Å for (S)-ibuprofen. Two independent RDKit ensembles
+with seeds `seed` and `seed + 1` gave 0.42 Å and 0.46 Å at the same precision.
 
 ```sh
 python -m benchmarks.rdkit_conformer_quality
