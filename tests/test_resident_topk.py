@@ -123,3 +123,23 @@ def test_neon_small_library_pads_and_keeps_empty_score_convention():
     np.testing.assert_array_equal(ids[0, :3], [0, 1, 2])
     assert np.isnan(scores[:, 3:]).all()
     assert (ids[:, 3:] == -1).all()
+
+
+@pytest.mark.parametrize(("size", "width", "hits", "query_count"), [
+    (193, 32, 8, 3),
+    (4111, 32, 8, 33),
+    (4111, 64, 32, 33),
+])
+def test_metal_topk_covers_partial_target_and_query_tiles(size, width, hits, query_count):
+    rng = np.random.default_rng(412)
+    words = rng.integers(0, 2**32, size=(size, width), dtype=np.uint32)
+    words[127:130] = words[4]
+    words[-1] = words[4]
+    query_ids = np.r_[4, rng.choice(size, query_count - 1, replace=False)]
+    fps = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in words]
+    reference = np.array([DataStructs.BulkTanimotoSimilarity(fps[i], fps) for i in query_ids])
+    expected_ids = np.argsort(-reference, kind="stable", axis=1)[:, :hits]
+
+    scores, ids = ResidentTanimotoIndex(words).search(words[query_ids], hits, backend="metal")
+    np.testing.assert_array_equal(ids, expected_ids)
+    np.testing.assert_array_equal(scores, np.take_along_axis(reference, expected_ids, axis=1))
