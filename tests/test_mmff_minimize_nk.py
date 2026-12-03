@@ -139,3 +139,46 @@ def test_dense_bfgs_fused_direction_remains_on_the_rdkit_surface():
         assert float(energy) == pytest.approx(final_energy, abs=1e-3)
         assert final_energy < initial_energy
         assert np.max(np.abs(reference.CalcGrad(pose))) < 0.1
+
+
+@pytest.mark.parametrize(("tag", "hand"), [("@@", "R"), ("@", "S")])
+def test_ibuprofen_pipeline_matches_rdkit_mmff_from_identical_starts(tag, hand):
+    from rdkit.Chem import rdMolAlign
+
+    from mlxmolkit import generate_conformers_nk
+
+    smiles = f"CC(C)Cc1ccc([C{tag}H](C)C(=O)O)cc1"
+    count = 6
+    settings = dict(variant="ETKDGv2", seed=42, max_rounds=1, oversample=0)
+    start = generate_conformers_nk([smiles], count, **settings).molecules[0]
+    metal = generate_conformers_nk(
+        [smiles], count, run_mmff=True, mmff_max_iters=1000, **settings,
+    ).molecules[0]
+    assert start.n_attempted == metal.n_attempted == count
+    assert len(start.positions_3d) == len(metal.positions_3d) == count
+    assert metal.mmff_applied
+
+    initial = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    for xyz in start.positions_3d:
+        conf = Chem.Conformer(initial.GetNumAtoms())
+        conf.SetPositions(xyz.astype(np.float64))
+        initial.AddConformer(conf, assignId=True)
+    reference = Chem.Mol(initial)
+    result = rdForceFieldHelpers.MMFFOptimizeMoleculeConfs(reference, numThreads=1, maxIters=1000)
+    assert all(status == 0 for status, _ in result)
+
+    probe = Chem.Mol(initial)
+    props = rdForceFieldHelpers.MMFFGetMoleculeProperties(initial)
+    for cid, (xyz, (_, ref_energy)) in enumerate(zip(metal.positions_3d, result)):
+        probe.GetConformer(cid).SetPositions(xyz.astype(np.float64))
+        Chem.AssignStereochemistryFrom3D(probe, confId=cid, replaceExistingTags=True)
+        assert [label for _, label in Chem.FindMolChiralCenters(probe)] == [hand]
+        field = rdForceFieldHelpers.MMFFGetMoleculeForceField(initial, props, confId=cid)
+        energy = field.CalcEnergy(tuple(xyz.ravel().astype(np.float64)))
+        assert energy == pytest.approx(ref_energy, abs=0.001)
+
+    ref_heavy = Chem.RemoveHs(reference)
+    probe_heavy = Chem.RemoveHs(probe)
+    for cid in range(count):
+        rmsd, _, _ = rdMolAlign.GetBestAlignmentTransform(probe_heavy, ref_heavy, cid, cid)
+        assert rmsd < 0.025
