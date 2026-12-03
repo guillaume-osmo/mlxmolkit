@@ -9,7 +9,6 @@ Loads libfused_metal.dylib which contains:
 from __future__ import annotations
 
 import ctypes
-import os
 from pathlib import Path
 
 import numpy as np
@@ -30,10 +29,10 @@ def _get_lib():
             "-framework Metal -framework Foundation "
             "-o libfused_metal.dylib fused_pipeline.mm"
         )
-    _lib = ctypes.cdll.LoadLibrary(str(dylib_path))
+    library = ctypes.cdll.LoadLibrary(str(dylib_path))
 
-    _lib.fused_tanimoto_pipeline.restype = ctypes.c_int
-    _lib.fused_tanimoto_pipeline.argtypes = [
+    library.fused_tanimoto_pipeline.restype = ctypes.c_int
+    library.fused_tanimoto_pipeline.argtypes = [
         ctypes.POINTER(ctypes.c_uint32),  # fp_u32
         ctypes.c_int,                     # N
         ctypes.c_int,                     # nwords
@@ -44,10 +43,11 @@ def _get_lib():
         ctypes.POINTER(ctypes.c_double),  # gpu_ms (out)
     ]
 
-    _lib.free_indices.restype = None
-    _lib.free_indices.argtypes = [ctypes.POINTER(ctypes.c_int32)]
+    library.free_indices.restype = None
+    library.free_indices.argtypes = [ctypes.POINTER(ctypes.c_int32)]
 
-    return _lib
+    _lib = library
+    return library
 
 
 def fused_neighbor_list_native(
@@ -62,13 +62,19 @@ def fused_neighbor_list_native(
         cutoff: Tanimoto similarity threshold.
 
     Returns:
-        (offsets, indices, gpu_ms) where offsets is (N+1,) int32,
-        indices is (n_edges,) int32, and gpu_ms is GPU time in milliseconds.
+        (offsets, indices, gpu_ms). Offsets widen to int64 when needed.
+        GPU time is in milliseconds, or NaN when the MLX path is used.
     """
-    lib = _get_lib()
-
     fp_u32 = np.ascontiguousarray(fp_u32, dtype=np.uint32)
     N, nwords = fp_u32.shape
+    cutoff = float(cutoff)
+    if not np.isfinite(cutoff):
+        raise ValueError("cutoff must be finite")
+    if not N or (not nwords and cutoff > 0):
+        return np.zeros(N + 1, dtype=np.int32), np.empty(0, dtype=np.int32), 0.0
+    if not nwords:
+        return _mlx_neighbor_list(fp_u32, cutoff)
+    lib = _get_lib()
 
     offsets = np.zeros(N + 1, dtype=np.int32)
     indices_ptr = ctypes.POINTER(ctypes.c_int32)()
@@ -86,15 +92,28 @@ def fused_neighbor_list_native(
         ctypes.byref(gpu_ms),
     )
 
+    if rc == -7:
+        return _mlx_neighbor_list(fp_u32, cutoff)
     if rc != 0:
         raise RuntimeError(f"Native Metal pipeline failed with error code {rc}")
 
     total = n_edges.value
     if total > 0:
         buf = (ctypes.c_int32 * total).from_address(ctypes.addressof(indices_ptr.contents))
-        indices = np.ctypeslib.as_array(buf).copy()
-        lib.free_indices(indices_ptr)
+        try:
+            indices = np.ctypeslib.as_array(buf).copy()
+        finally:
+            lib.free_indices(indices_ptr)
     else:
         indices = np.array([], dtype=np.int32)
 
     return offsets, indices, gpu_ms.value
+
+
+def _mlx_neighbor_list(fp_u32, cutoff):
+    import mlx.core as mx
+
+    from .fused_tanimoto_nlist import fused_neighbor_list_metal
+
+    offsets, indices = fused_neighbor_list_metal(mx.array(fp_u32), cutoff)
+    return offsets, indices, float("nan")

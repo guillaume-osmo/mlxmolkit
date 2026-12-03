@@ -24,6 +24,10 @@ __version__ = "0.4.0"
 
 # Public name -> the module that defines it.
 _LAZY_EXPORTS = {
+    "eeem_charges_mlx": "mlxmolkit.extended_charges",
+    "eeem_charges_batch_mlx": "mlxmolkit.extended_charges",
+    "epeop_charges_mlx": "mlxmolkit.extended_charges",
+    "epeop_charges_batch_mlx": "mlxmolkit.extended_charges",
     # --- Binary-FP pipeline (Morgan / Tanimoto / Butina) ---
     "tanimoto_matrix_metal_u32": "mlxmolkit.tanimoto_metal_u32",
     "fused_neighbor_list_metal": "mlxmolkit.fused_tanimoto_nlist",
@@ -90,6 +94,10 @@ def __dir__():
 
 
 __all__ = [
+    "eeem_charges_mlx",
+    "eeem_charges_batch_mlx",
+    "epeop_charges_mlx",
+    "epeop_charges_batch_mlx",
     # Conformer generation
     "generate_conformers_nk",
     "ConformerResult",

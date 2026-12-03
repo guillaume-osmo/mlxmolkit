@@ -185,3 +185,14 @@ def test_three_atom_molecules_do_not_crash_the_batch():
     res = generate_conformers_nk(smis, n_confs_per_mol=2, variant="srETKDGv3", seed=7)
     assert len(res.molecules) == len(smis)
     assert all(len(m.positions_3d) > 0 for m in res.molecules)
+
+
+def test_conformer_input_errors_are_reported_before_metal_dispatch():
+    from mlxmolkit import generate_conformers_nk
+
+    with pytest.raises(ValueError, match="index 1"):
+        generate_conformers_nk(["CCO", ""])
+    with pytest.raises(ValueError, match="etk_max_iters"):
+        generate_conformers_nk(["CCO"], etk_max_iters=-1)
+    with pytest.raises(ValueError, match="max_confs_per_batch"):
+        generate_conformers_nk(["CCO"], max_confs_per_batch=-1)

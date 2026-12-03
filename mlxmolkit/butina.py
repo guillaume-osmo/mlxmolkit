@@ -63,6 +63,8 @@ def butina_from_neighbor_list_csr(
     members' neighbors -- O(cluster_size x avg_degree) -- instead of re-sorting
     all remaining points, which is what RDKit does.
     """
+    if n == 0:
+        return ButinaResult(clusters=[], cutoff=cutoff)
     offsets = np.asarray(offsets)
     indices = np.asarray(indices)
 
@@ -127,6 +129,8 @@ def butina_from_similarity_matrix(
 
     ``reordering`` is forwarded to :func:`butina_from_neighbor_list_csr`.
     """
+    if sim.ndim != 2 or sim.shape[0] != sim.shape[1]:
+        raise ValueError("similarity matrix must be square")
     N = sim.shape[0]
     nbrs = []
     for i in range(N):
@@ -134,7 +138,7 @@ def butina_from_similarity_matrix(
         js = js[js != i]
         nbrs.append(js)
 
-    offsets = np.zeros(N + 1, dtype=np.int32)
+    offsets = np.zeros(N + 1, dtype=np.int64)
     for i, js in enumerate(nbrs):
         offsets[i + 1] = offsets[i] + len(js)
     indices = np.concatenate(nbrs) if any(len(j) > 0 for j in nbrs) else np.array([], dtype=np.int64)
@@ -180,7 +184,7 @@ def butina_tanimoto_mlx(
     N = int(fp_u32.shape[0])
 
     # For moderate N the single-dispatch fused kernel is fastest
-    if N <= 100_000:
+    if N <= 100_000 and block_size is None and max_memory_bytes is None:
         from .fused_tanimoto_nlist import fused_neighbor_list_metal
         offsets, indices = fused_neighbor_list_metal(fp_u32, cutoff)
     else:

@@ -304,3 +304,33 @@ def test_butina_tanimoto_mlx_matches_rdkit(reordering):
     assert max(len(c) for c in ours) > 5
     assert sum(len(c) == 1 for c in ours) > 0
     assert ours == theirs
+
+
+def test_explicit_tiling_and_fingerprints_wider_than_threadgroup_storage():
+    words = np.zeros((3, 71), dtype=np.uint32)
+    words[:, -1] = [1, 3, 6]
+    expected = ([0, 1, 2, 2], [1, 0])
+    for actual in (fused_neighbor_list_metal(mx.array(words), np.float32(0.5), compiled=False),
+                   tanimoto_neighbors_blockwise(mx.array(words), np.float32(0.5), block_size=2)):
+        for got, ref in zip(actual, expected):
+            np.testing.assert_array_equal(got, ref)
+    fingerprints = mx.array(words.view(np.uint8))
+    result = butina_tanimoto_mlx(fingerprints, 0.5, block_size=2)
+    assert result.clusters == [(1, 0), (2,)]
+    with pytest.raises(ValueError, match="block_size"):
+        butina_tanimoto_mlx(fingerprints, 0.5, block_size=0)
+
+
+def test_empty_fingerprints_and_large_csr_offsets():
+    from mlxmolkit.fused_tanimoto_nlist import _csr_offsets
+
+    empty = mx.zeros((0, 71), dtype=mx.uint32)
+    for kernel in (fused_neighbor_list_metal, tanimoto_neighbors_blockwise):
+        offsets, indices = kernel(empty, 0.25)
+        np.testing.assert_array_equal(offsets, [0])
+        assert len(indices) == 0
+    assert not butina_tanimoto_mlx(mx.zeros((0, 4), dtype=mx.uint8), 0.25).clusters
+    counts = np.array([np.iinfo(np.int32).max, 7], dtype=np.int32)
+    offsets = _csr_offsets(counts)
+    assert offsets.dtype == np.int64
+    np.testing.assert_array_equal(offsets, [0, 2147483647, 2147483654])

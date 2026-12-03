@@ -101,3 +101,17 @@ def test_mmff_minimize_nk_rejects_unknown_dielectric_model():
     mmff_params.ele_diel_model = 0
     with pytest.raises(ValueError, match="ele_diel_model"):
         mmff_minimize_nk([mmff_params], [1], _positions(mol).reshape(-1))
+
+
+def test_mmff_rejects_hessian_overflow_before_allocating_gpu_buffers():
+    from mlxmolkit.mmff_params import MMFFParams
+
+    params = MMFFParams(n_atoms=50_000)
+    with pytest.raises(ValueError, match="workspace indexing limits"):
+        mmff_minimize_nk([params], [1], np.empty(0, dtype=np.float32))
+
+
+def test_mmff_invalid_iter_counts_and_empty_batch():
+    with pytest.raises(ValueError, match="max_iters"):
+        mmff_minimize_nk([], [], np.empty(0), max_iters=-1)
+    assert all(array.shape == (0,) for array in mmff_minimize_nk([], [], np.empty(0)))

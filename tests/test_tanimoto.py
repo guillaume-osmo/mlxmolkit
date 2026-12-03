@@ -50,3 +50,24 @@ def test_tanimoto_tiled_matches_naive():
         tiled = np.array(tanimoto_matrix_metal_u32(fp_u32, use_tiled=True))
         np.testing.assert_allclose(tiled, naive, rtol=1e-5, atol=1e-6,
                                    err_msg=f"Tiled vs naive mismatch at N={N}")
+
+
+def test_empty_and_mismatched_tanimoto_inputs():
+    import pytest
+
+    empty = mx.zeros((0, 2), dtype=mx.uint32)
+    ordinary = mx.ones((2, 2), dtype=mx.uint32)
+    assert tanimoto_matrix_metal_u32(empty, ordinary).shape == (0, 2)
+    np.testing.assert_array_equal(np.asarray(tanimoto_matrix_metal_u32(ordinary[:, :0])), np.zeros((2, 2)))
+    with pytest.raises(ValueError, match="widths"):
+        tanimoto_matrix_metal_u32(ordinary, ordinary[:, :1])
+
+
+def test_morgan_generator_honors_chirality():
+    from mlxmolkit import morgan_fp_bytes_from_smiles
+
+    smiles = ["C[C@H](O)F", "C[C@@H](O)F"]
+    chiral = np.asarray(morgan_fp_bytes_from_smiles(smiles, use_rdkit_generator=True, use_chirality=True))
+    achiral = np.asarray(morgan_fp_bytes_from_smiles(smiles, use_rdkit_generator=True, use_chirality=False))
+    assert not np.array_equal(chiral[0], chiral[1])
+    np.testing.assert_array_equal(achiral[0], achiral[1])

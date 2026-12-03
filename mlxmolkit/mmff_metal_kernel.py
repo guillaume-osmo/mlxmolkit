@@ -35,7 +35,7 @@ const float CS = -2.0f;
 // RDKit 2026.09.2 AngleBend.cpp: cb = -0.006981317, c2 = 143.9325 * DEG2RAD^2.
 const float CB = -0.006981317f;
 const float ABC = 0.0438443468f;
-const float SBC = 2.51210f;
+const float SBC = MDYNE * (M_PI_F / 180.0f);
 const float ELC = 332.0716f;
 const float ELD = 0.05f;
 const float R2D = 57.295779513082323f;
@@ -286,7 +286,7 @@ const float CS = -2.0f;
 // RDKit 2026.09.2 AngleBend.cpp: cb = -0.006981317, c2 = 143.9325 * DEG2RAD^2.
 const float CB = -0.006981317f;
 const float ABC = 0.0438443468f;
-const float SBC = 2.51210f;
+const float SBC = MDYNE * (M_PI_F / 180.0f);
 const float ELC = 332.0716f;
 const float ELD = 0.05f;
 const float R2D = 57.295779513082323f;
@@ -831,7 +831,7 @@ const float CS = -2.0f;
 // RDKit 2026.09.2 AngleBend.cpp: cb = -0.006981317, c2 = 143.9325 * DEG2RAD^2.
 const float CB = -0.006981317f;
 const float ABC = 0.0438443468f;
-const float SBC = 2.51210f;
+const float SBC = MDYNE * (M_PI_F / 180.0f);
 const float ELC = 332.0716f;
 const float ELD = 0.05f;
 const float R2D = 57.295779513082323f;
