@@ -71,6 +71,8 @@ _LAZY_EXPORTS = {
     "cosine_matrix_dense": "mlxmolkit.cosine_dense",
     "l2_normalize_rows": "mlxmolkit.cosine_dense",
     "max_cosine_to_set": "mlxmolkit.cosine_dense",
+    "SubstructLibrary": "mlxmolkit.substructure",
+    "find_mcs_pairs": "mlxmolkit.substructure",
     # --- Conformer generation ---
     "generate_conformers_nk": "mlxmolkit.conformer_pipeline_v2",
     "ConformerResult": "mlxmolkit.conformer_pipeline_v2",
@@ -145,6 +147,8 @@ __all__ = [
     "cosine_matrix_dense",
     "l2_normalize_rows",
     "max_cosine_to_set",
+    "SubstructLibrary",
+    "find_mcs_pairs",
     "ATOM_FEATURE_NAMES",
     "DipoleFeatureTensors",
     "dipole_atom_feature_tensors",
