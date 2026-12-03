@@ -10,13 +10,12 @@ from ._packed import _as_words, _popcounts, _positive_int
 
 _INDEX_MASK = (1 << 27) - 1
 _COMMON_MASK = (1 << 12) - 1
-_TILE = 128
 
 
-@lru_cache(maxsize=3)
-def _tile_topk(width):
+@lru_cache(maxsize=6)
+def _tile_topk(width: int, tile_shift: int):
     return mx.fast.metal_kernel(
-        name=f"resident_tanimoto_topk_special_{width}",
+        name=f"resident_tanimoto_topk_{width}_{tile_shift}",
         input_names=["queries", "references_t", "q_counts", "r_counts", "options"],
         output_names=["tile_keys"],
         source="""
@@ -26,12 +25,16 @@ def _tile_topk(width):
         uint checked = q_counts[query];
         uint reference_count = references_t_shape[1];
         uint width = STATIC_WIDTH;
-        uint local_keys[4];
-        uint intersections[4];
+        constexpr uint tile_shift = TILE_SHIFT;
+        constexpr uint tile_size = 1u << tile_shift;
+        constexpr uint slots_per_lane = tile_size / 32;
+        constexpr uint slot_mask = tile_size - 1;
+        uint local_keys[slots_per_lane];
+        uint intersections[slots_per_lane];
         #pragma unroll
-        for (uint part = 0; part < 4; ++part) {
+        for (uint part = 0; part < slots_per_lane; ++part) {
             uint slot = part * 32 + lane;
-            uint col = 128 * tile + slot;
+            uint col = tile_size * tile + slot;
             local_keys[part] = 0;
             intersections[part] = 0;
             if (col >= reference_count || (options[1] && col == options[2] + query)) {
@@ -54,7 +57,7 @@ def _tile_topk(width):
                 if (residual < 0) --rank;
                 else if (residual >= RANK_TYPE(total)) ++rank;
             }
-            local_keys[part] = ((rank + 1) << 7) | (127 - slot);
+            local_keys[part] = ((rank + 1) << tile_shift) | (slot_mask - slot);
             intersections[part] = common;
         }
         uint keep = options[0];
@@ -62,18 +65,18 @@ def _tile_topk(width):
         for (uint ordinal = 0; ordinal < keep; ++ordinal) {
             uint best = 0;
             uint part = 0;
-            for (uint i = 0; i < 4; ++i) {
+            for (uint i = 0; i < slots_per_lane; ++i) {
                 if (local_keys[i] > best) {
                     best = local_keys[i];
                     part = i;
                 }
             }
             uint best_key = simd_max(best);
-            uint slot = 127 - (best_key & 127);
+            uint slot = slot_mask - (best_key & slot_mask);
             uint common = simd_shuffle(intersections[part], ushort(slot & 31));
             if (lane == 0) {
-                ulong rank = best_key >> 7;
-                ulong index_order = 134217727u - (128u * tile + slot);
+                ulong rank = best_key >> tile_shift;
+                ulong index_order = 134217727u - (tile_size * tile + slot);
                 tile_keys[out + ordinal] = best_key ? long((rank << 39) | (index_order << 12) | common) : 0;
             }
             if (best == best_key) local_keys[part] = 0;
@@ -81,7 +84,8 @@ def _tile_topk(width):
         """.replace("STATIC_WIDTH", str(width) if width else "queries_shape[1]")
             .replace("RANK_SCALE", "1048576.0f" if width == 32 else "4194304.0f")
             .replace("RANK_TYPE", "int" if width == 32 else "long")
-            .replace("RANK_SHIFT", "20" if width == 32 else "22"),
+            .replace("RANK_SHIFT", "20" if width == 32 else "22")
+            .replace("TILE_SHIFT", str(tile_shift)),
     )
 
 
@@ -177,12 +181,18 @@ class ResidentTanimotoIndex:
         if not n or not q_count:
             return scores, indices
 
-        tiles = (n + _TILE - 1) // _TILE
+        # Wider tiles reduce the number of candidates the final merge reads
+        # on large libraries. Small libraries benefit from smaller tiles.
+        tile_shift = 8 if n >= 4096 else 7
+        tile_size = 1 << tile_shift
+        tiles = (n + tile_size - 1) // tile_size
+        fixed_width = bits.shape[1] if bits.shape[1] in (32, 64) else 0
+        tile_topk = _tile_topk(fixed_width, tile_shift)
         retained = min(k, n)
         for start in range(0, q_count, 256):
             end = min(start + 256, q_count)
             rows = end - start
-            keys = _tile_topk(bits.shape[1] if bits.shape[1] in (32, 64) else 0)(
+            keys = tile_topk(
                 inputs=[bits[start:end], self._references_t, counts[start:end], self._counts,
                         mx.array([retained, self_search, start], dtype=mx.uint32)],
                 grid=(32 * tiles, rows, 1), threadgroup=(32, 1, 1),

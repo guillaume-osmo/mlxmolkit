@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from mlxmolkit import FingerprintSearchIndex, ResidentTanimotoIndex
 
@@ -31,16 +32,17 @@ def test_resident_tanimoto_empty_and_padding():
             np.testing.assert_array_equal(result, oracle)
 
 
-def test_resident_topk_matches_rdkit_for_explicit_queries():
+@pytest.mark.parametrize(("size", "hits"), [(2051, 8), (4101, 32)])
+def test_resident_topk_matches_rdkit_for_explicit_queries(size, hits):
     from rdkit import DataStructs
 
     rng = np.random.default_rng(93)
-    words = rng.integers(0, 2**32, size=(2051, 32), dtype=np.uint32)
+    words = rng.integers(0, 2**32, size=(size, 32), dtype=np.uint32)
     words[1200:1203] = words[4]
     indices = [4, 793, 2000]
     targets = [DataStructs.CreateFromBinaryText(row.tobytes()) for row in words]
     expected = np.array([DataStructs.BulkTanimotoSimilarity(targets[i], targets) for i in indices])
-    order = np.argsort(-expected, kind="stable", axis=1)[:, :8]
-    scores, hits = ResidentTanimotoIndex(words).search(words[indices], np.int64(8))
-    np.testing.assert_array_equal(hits, order)
+    order = np.argsort(-expected, kind="stable", axis=1)[:, :hits]
+    scores, actual_indices = ResidentTanimotoIndex(words).search(words[indices], np.int64(hits))
+    np.testing.assert_array_equal(actual_indices, order)
     np.testing.assert_array_equal(scores, np.take_along_axis(expected, order, axis=1))
