@@ -139,3 +139,82 @@ def test_dense_bfgs_fused_direction_remains_on_the_rdkit_surface():
         assert float(energy) == pytest.approx(final_energy, abs=1e-3)
         assert final_energy < initial_energy
         assert np.max(np.abs(reference.CalcGrad(pose))) < 0.1
+
+
+@pytest.mark.parametrize(("tag", "hand"), [("@@", "R"), ("@", "S")])
+def test_ibuprofen_pipeline_matches_rdkit_mmff_from_identical_starts(tag, hand):
+    from rdkit.Chem import rdMolAlign
+
+    from mlxmolkit import generate_conformers_nk
+
+    smiles = f"CC(C)Cc1ccc([C{tag}H](C)C(=O)O)cc1"
+    count = 6
+    settings = dict(variant="ETKDGv2", seed=42, max_rounds=1, oversample=0)
+    start = generate_conformers_nk([smiles], count, **settings).molecules[0]
+    metal = generate_conformers_nk(
+        [smiles], count, run_mmff=True, mmff_max_iters=1000, **settings,
+    ).molecules[0]
+    assert start.n_attempted == metal.n_attempted == count
+    assert len(start.positions_3d) == len(metal.positions_3d) == count
+    assert metal.mmff_applied
+
+    initial = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    for xyz in start.positions_3d:
+        conf = Chem.Conformer(initial.GetNumAtoms())
+        conf.SetPositions(xyz.astype(np.float64))
+        initial.AddConformer(conf, assignId=True)
+    reference = Chem.Mol(initial)
+    result = rdForceFieldHelpers.MMFFOptimizeMoleculeConfs(reference, numThreads=1, maxIters=1000)
+    assert all(status == 0 for status, _ in result)
+
+    probe = Chem.Mol(initial)
+    props = rdForceFieldHelpers.MMFFGetMoleculeProperties(initial)
+    for cid, (xyz, (_, ref_energy)) in enumerate(zip(metal.positions_3d, result)):
+        probe.GetConformer(cid).SetPositions(xyz.astype(np.float64))
+        Chem.AssignStereochemistryFrom3D(probe, confId=cid, replaceExistingTags=True)
+        assert [label for _, label in Chem.FindMolChiralCenters(probe)] == [hand]
+        field = rdForceFieldHelpers.MMFFGetMoleculeForceField(initial, props, confId=cid)
+        energy = field.CalcEnergy(tuple(xyz.ravel().astype(np.float64)))
+        assert energy == pytest.approx(ref_energy, abs=0.001)
+
+    ref_heavy = Chem.RemoveHs(reference)
+    probe_heavy = Chem.RemoveHs(probe)
+    for cid in range(count):
+        rmsd, _, _ = rdMolAlign.GetBestAlignmentTransform(probe_heavy, ref_heavy, cid, cid)
+        assert rmsd < 0.025
+
+
+def test_packed_mmff_keeps_torsion_gradient_when_cosine_rounds_to_one():
+    from mlxmolkit.mmff_minimize import _MSL_HEADER
+
+    # Both nearly planar geometries have a cosine that rounds to ±1 in float32.
+    # For V2=20 and V1=V3=0 the exact energy is 20 * z² / (1 + z²).
+    z = 1e-4
+    positions = np.asarray([
+        [(0, 1, 0), (0, 0, 0), (1, 0, 0), (1, 1, z)],
+        [(0, 1, 0), (0, 0, 0), (1, 0, 0), (1, -1, -z)],
+        [(0, 1, 0), (0, 0, 0), (1, 0, 0), (1, 1, 0)],
+    ], dtype=np.float32)
+    kernel = mx.fast.metal_kernel(
+        name="mmff_test_nearly_planar_torsion",
+        header=_MSL_HEADER,
+        input_names=["positions"],
+        output_names=["serial", "gather"],
+        source="""
+int base = 4 * int(thread_position_in_grid.x);
+for (int i = 0; i < 12; ++i) serial[3 * base + i] = 0.0f;
+torsion_g(positions, serial, base, base + 1, base + 2, base + 3, 0.0f, 20.0f, 0.0f);
+for (int role = 0; role < 4; ++role) {
+    float acc[3] = {0.0f, 0.0f, 0.0f};
+    torsion_g_role(positions, acc, role, base, base + 1, base + 2, base + 3, 0.0f, 20.0f, 0.0f);
+    for (int axis = 0; axis < 3; ++axis) gather[3 * (base + role) + axis] = acc[axis];
+}
+""",
+    )
+    serial, gather = kernel(
+        inputs=[mx.array(positions)], grid=(3, 1, 1), threadgroup=(3, 1, 1),
+        output_shapes=[positions.shape, positions.shape], output_dtypes=[mx.float32, mx.float32],
+    )
+    expected = 40 * positions[:, 3, 2] / (1 + positions[:, 3, 2] ** 2) ** 2
+    np.testing.assert_allclose(np.asarray(serial)[:, 3, 2], expected, atol=1e-7)
+    np.testing.assert_array_equal(np.asarray(gather), np.asarray(serial))

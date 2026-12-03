@@ -180,19 +180,37 @@ Enamine REAL subset:
 
 ## Conformer quality vs RDKit
 
-### Rescored by RDKit's MMFF94 (k=20, ETKDGv2)
+### ETKDGv2 ensembles rescored with RDKit MMFF94
 
-After MMFF optimization, mlxmolkit conformers reach the **same energy basins**:
+RDKit 2026.09.2 and MLXMolKit each generated 20 conformers per seed at seeds
+1, 19 and 42. The table pools 60 Metal conformers per row. Each conformer is
+matched to the closest RDKit conformer from the same seed and optimisation
+stage. RMSD uses heavy atoms, allows equivalent-atom permutations, and
+aligns by proper rotation. The ibuprofen stereoisomers are specified and
+scored separately. Energies at the final coordinates are rescored with RDKit
+MMFF94.
 
-| Molecule | Atoms | RMSD pre-MMFF | RMSD post-MMFF | ΔE |
+| Molecule | Atoms with H | Median RMSD before MMFF | Median RMSD after MMFF | 90th-percentile RMSD after MMFF |
 |---|---:|---:|---:|---:|
-| Benzene | 12 | 0.12 Å | **0.00 Å** | **0.0** |
-| Aspirin | 21 | 0.98 Å | **0.00 Å** | **0.0** |
-| Ibuprofen | 33 | 1.79 Å | **0.96 Å** | **0.6** |
-| Acetaminophen | 20 | 0.99 Å | **0.00 Å** | **0.0** |
+| Benzene | 12 | 0.008 Å | <0.001 Å | <0.001 Å |
+| Aspirin | 21 | 0.045 Å | <0.001 Å | 0.0014 Å |
+| (R)-Ibuprofen | 33 | 0.107 Å | 0.0011 Å | 0.476 Å |
+| (S)-Ibuprofen | 33 | 0.115 Å | 0.0011 Å | 0.476 Å |
+| Acetaminophen | 20 | 0.029 Å | <0.001 Å | 0.0080 Å |
 
-Bond and angle geometry match RDKit within 0.03 Å; the post-MMFF energy gap is
-under 1 kcal/mol.
+For 120 ibuprofen conformers, both optimisers also started from the identical
+Metal-generated ETKDGv2 coordinates. The largest endpoint differences were
+0.0144 Å heavy-atom RMSD and 0.000916 kcal/mol in RDKit-rescored energy. The
+90th-percentile values above describe overlap between independently sampled
+ensembles.
+
+In the reverse comparison, 90th-percentile RDKit-to-Metal RMSD was 0.42 Å
+for (R)-ibuprofen and 0.46 Å for (S)-ibuprofen. Two independent RDKit ensembles
+with seeds `seed` and `seed + 1` gave 0.42 Å and 0.46 Å at the same precision.
+
+```sh
+python -m benchmarks.rdkit_conformer_quality
+```
 
 ### Shape and electrostatic overlap (N=20, k=10, CHEESE charge-training subset)
 

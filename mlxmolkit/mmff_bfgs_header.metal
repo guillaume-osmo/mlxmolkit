@@ -273,6 +273,15 @@ inline float torsion_e(
     return 0.5f * (V1*(1.0f+cosPhi) + V2*(1.0f-cos2) + V3*(1.0f+cos3));
 }
 
+// The derivative with respect to the cosine is finite at ±1. A cosine
+// rounded to either endpoint can still come from a nonplanar geometry.
+inline float torsion_dE_dcos(float cosPhi, float V1, float V2, float V3) {
+    float sinPhiSq = 1.0f - cosPhi*cosPhi;
+    float sin2 = 2.0f * cosPhi;
+    float sin3 = 3.0f - 4.0f * sinPhiSq;
+    return 0.5f * (V1 - 2.0f*V2*sin2 + 3.0f*V3*sin3);
+}
+
 // ---- Torsion gradient for one term ----
 inline void torsion_g(
     const device float* pos, device float* grad,
@@ -295,13 +304,7 @@ inline void torsion_g(
     float in2 = min(rsqrt(n2sq), 1e5f);
     for (int d = 0; d < 3; d++) { c1[d]*=in1; c2[d]*=in2; }
     float cosPhi = clamp(c1[0]*c2[0]+c1[1]*c2[1]+c1[2]*c2[2], -1.0f, 1.0f);
-    float sinPhiSq = 1.0f - cosPhi*cosPhi;
-    float sinTerm = 0.0f;
-    if (sinPhiSq > 0.0f) {
-        float sin2 = 2.0f * cosPhi;
-        float sin3 = 3.0f - 4.0f * sinPhiSq;
-        sinTerm = 0.5f * (V1 - 2.0f*V2*sin2 + 3.0f*V3*sin3);
-    }
+    float sinTerm = torsion_dE_dcos(cosPhi, V1, V2, V3);
     float dT0[3], dT1[3];
     for (int d = 0; d < 3; d++) {
         dT0[d] = in1 * (c2[d] - cosPhi*c1[d]);
@@ -688,13 +691,7 @@ inline void torsion_g_role(const device float* pos, thread float* acc, int role,
     float in2 = min(rsqrt(n2sq), 1e5f);
     for (int d = 0; d < 3; d++) { c1[d]*=in1; c2[d]*=in2; }
     float cosPhi = clamp(c1[0]*c2[0]+c1[1]*c2[1]+c1[2]*c2[2], -1.0f, 1.0f);
-    float sinPhiSq = 1.0f - cosPhi*cosPhi;
-    float sinTerm = 0.0f;
-    if (sinPhiSq > 0.0f) {
-        float sin2 = 2.0f * cosPhi;
-        float sin3 = 3.0f - 4.0f * sinPhiSq;
-        sinTerm = 0.5f * (V1 - 2.0f*V2*sin2 + 3.0f*V3*sin3);
-    }
+    float sinTerm = torsion_dE_dcos(cosPhi, V1, V2, V3);
     float dT0[3], dT1[3];
     for (int d = 0; d < 3; d++) {
         dT0[d] = in1 * (c2[d] - cosPhi*c1[d]);
