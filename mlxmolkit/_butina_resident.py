@@ -6,6 +6,7 @@ from functools import lru_cache
 import mlx.core as mx
 import numpy as np
 
+from ._butina_dynamic import _assign_dynamic_waves
 from ._packed import _as_words, _popcounts, _positive_int
 from .butina_device import ButinaDeviceResult
 
@@ -126,11 +127,27 @@ if (lane == 0) degrees[row] = degree;
     )
 
 
-@lru_cache(maxsize=3)
-def _assign_kernel(threads: int):
+@lru_cache(maxsize=6)
+def _assign_kernel(threads: int, try_waves: bool = False):
+    inputs = ["graph", "initial_degrees", "reorder"]
+    use_wave_result = ""
+    name = f"butina_resident_assign_{threads}"
+    if try_waves:
+        name += "_dynamic_waves"
+        inputs += ["wave_remaining", "wave_labels", "wave_centroids", "wave_count"]
+        use_wave_result = """
+if (wave_remaining[0] == 0) {
+    for (int row = lane; row < n; row += threads) {
+        labels[row] = wave_labels[row];
+        centroids[row] = wave_centroids[row];
+    }
+    if (lane == 0) cluster_count[0] = wave_count[0];
+    return;
+}
+"""
     return mx.fast.metal_kernel(
-        name=f"butina_resident_assign_{threads}",
-        input_names=["graph", "initial_degrees", "reorder"],
+        name=name,
+        input_names=inputs,
         output_names=["labels", "centroids", "cluster_count", "degrees", "members", "active_words"],
         source="""
 constexpr int threads = 256;
@@ -138,6 +155,7 @@ constexpr int simdgroups = threads / 32;
 int lane = thread_position_in_threadgroup.x;
 int n = graph_shape[0];
 int stride = graph_shape[1];
+WAVE_RESULT
 const auto barrier = mem_flags::mem_device | mem_flags::mem_threadgroup;
 threadgroup ulong best[simdgroups];
 threadgroup int center;
@@ -256,7 +274,8 @@ while (cluster < n) {
     threadgroup_barrier(barrier);
 }
 if (lane == 0) cluster_count[0] = cluster;
-""".replace("constexpr int threads = 256;", f"constexpr int threads = {threads};"),
+""".replace("constexpr int threads = 256;", f"constexpr int threads = {threads};")
+        .replace("WAVE_RESULT", use_wave_result),
     )
 
 
@@ -264,6 +283,9 @@ def butina_tanimoto_resident(
     fingerprints, cutoff: float, *, reordering: bool = True, max_graph_bytes: int = 128 << 20,
 ) -> ButinaDeviceResult:
     """Cluster in Metal memory and return GPU labels, centroid IDs, and count.
+
+    Large sparse graphs with reordering=True use bounded, linear scratch
+    space to remove independent dynamic clusters in parallel.
 
     The packed adjacency graph needs 4*N*ceil(N/32) bytes. The explicit
     byte limit is checked before dispatch. A uint32 MLX input stays resident.
@@ -315,8 +337,15 @@ def butina_tanimoto_resident(
         threads = 512
     else:
         threads = 256
-    labels, centroids, count, *_ = _assign_kernel(threads)(
-        inputs=[graph, degrees, mx.array([reordering], dtype=mx.bool_)],
+    inputs = [graph, degrees, mx.array([reordering], dtype=mx.bool_)]
+    if reordering and 4_096 <= n <= 32_768:
+        wave, remaining = _assign_dynamic_waves(graph, degrees)
+        inputs += [remaining, wave.labels, wave.centroids, wave.cluster_count[None]]
+        assign = _assign_kernel(threads, try_waves=True)
+    else:
+        assign = _assign_kernel(threads)
+    labels, centroids, count, *_ = assign(
+        inputs=inputs,
         grid=(threads, 1, 1), threadgroup=(threads, 1, 1),
         output_shapes=[(n,), (n,), (1,), (n,), (n,), (stride,)],
         output_dtypes=[mx.int32] * 5 + [mx.uint32], stream=mx.gpu,
