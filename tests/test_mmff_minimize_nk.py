@@ -115,3 +115,27 @@ def test_mmff_invalid_iter_counts_and_empty_batch():
     with pytest.raises(ValueError, match="max_iters"):
         mmff_minimize_nk([], [], np.empty(0), max_iters=-1)
     assert all(array.shape == (0,) for array in mmff_minimize_nk([], [], np.empty(0)))
+
+
+def test_dense_bfgs_fused_direction_remains_on_the_rdkit_surface():
+    mol = Chem.AddHs(Chem.MolFromSmiles("CCCOCCOCCOCC(O)C"))
+    embedding = AllChem.ETKDGv3()
+    embedding.randomSeed = 773
+    ids = list(AllChem.EmbedMultipleConfs(mol, 2, embedding))
+    assert len(ids) == 2
+    positions = np.ascontiguousarray(
+        [mol.GetConformer(cid).GetPositions() for cid in ids], dtype=np.float32,
+    )
+    params = extract_mmff_params(mol)
+    properties = rdForceFieldHelpers.MMFFGetMoleculeProperties(mol)
+    optimized, energies, _ = mmff_minimize_nk(
+        [params], [len(ids)], positions.reshape(-1), max_iters=1500, use_lbfgs=False,
+    )
+    for initial, final, energy, cid in zip(positions, optimized.reshape(positions.shape), energies, ids):
+        reference = rdForceFieldHelpers.MMFFGetMoleculeForceField(mol, properties, confId=cid)
+        pose = tuple(final.reshape(-1).astype(np.float64))
+        initial_energy = reference.CalcEnergy(tuple(initial.reshape(-1).astype(np.float64)))
+        final_energy = reference.CalcEnergy(pose)
+        assert float(energy) == pytest.approx(final_energy, abs=1e-3)
+        assert final_energy < initial_energy
+        assert np.max(np.abs(reference.CalcGrad(pose))) < 0.1

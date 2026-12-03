@@ -356,25 +356,31 @@
         float fac = tg_fac[0], fae = tg_fae[0], sum_dg = tg_sdg[0], sum_xi = tg_sxi[0];
 #endif
 
+        // Keep the updated row element in a register for the direction dot product.
         if (fac * fac > EPS_GUARD * sum_dg * sum_xi && fac > 0) {
             float fi = 1.0f / fac, fei = 1.0f / fae;
-            // Rank-2 Hessian update (ALL threads, parallel matrix elements)
-            for (int k = (int)tid; k < hess_total; k += (int)tg_size) {
-                int i = k / n_terms, j = k % n_terms;
-                float xi_i = my_old_pos[i], xi_j = my_old_pos[j];
-                float hd_i = my_hess_dg[i], hd_j = my_hess_dg[j];
-                float ai = fi * xi_i - fei * hd_i, aj = fi * xi_j - fei * hd_j;
-                my_H[k] += fi * xi_i * xi_j - fei * hd_i * hd_j + fae * ai * aj;
+            for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
+                float xi_i = my_old_pos[i], hd_i = my_hess_dg[i];
+                float ai = fi * xi_i - fei * hd_i;
+                float product = 0.0f;
+                for (int j = 0; j < n_terms; j++) {
+                    float xi_j = my_old_pos[j], hd_j = my_hess_dg[j];
+                    float aj = fi * xi_j - fei * hd_j;
+                    int k = i * n_terms + j;
+                    float element = my_H[k] + (fi * xi_i * xi_j - fei * hd_i * hd_j + fae * ai * aj);
+                    my_H[k] = element;
+                    product += element * my_grad[j];
+                }
+                my_dir[i] = -product;
             }
-            threadgroup_barrier(mem_flags::mem_device);
+        } else {
+            for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
+                float product = 0.0f;
+                for (int j = 0; j < n_terms; j++) product += my_H[i * n_terms + j] * my_grad[j];
+                my_dir[i] = -product;
+            }
         }
-
-        // Direction = -H @ grad (ALL threads, parallel rows)
-        for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
-            float s = 0;
-            for (int j = 0; j < n_terms; j++) s += my_H[i * n_terms + j] * my_grad[j];
-            my_dir[i] = -s;
-        }
+        threadgroup_barrier(mem_flags::mem_device);
     }
 
     if (tid == 0) {
