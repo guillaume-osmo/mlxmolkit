@@ -230,6 +230,10 @@ class Dynamics:
         cmask[cl_h[cl_h >= 0]] = True
         self.cmask = mx.array(cmask)[None, :, None]
         self.key = mx.random.key(seed)
+        # One traced graph per input shape: building the per-step graph in Python costs more
+        # than running it for small batches.
+        self._forces_compiled = mx.compile(self._forces)
+        self._advance_compiled = mx.compile(self._advance_with_key)
 
     def nlist(self, x: mx.array, box: mx.array):
         B, N = x.shape[0], x.shape[1]
@@ -240,6 +244,9 @@ class Dynamics:
         return nbr, nnb, ovf
 
     def forces(self, x, box, nbr, nnb):
+        return self._forces_compiled(x, box, nbr, nnb)
+
+    def _forces(self, x, box, nbr, nnb):
         ed, fd = kernels.direct_fused(x, box, nbr, nnb, self.maxnb, self.t)
         er, fr = ff.pme_energy_forces_fused(self.pme, x, box)
         eb, fb = self.bonded.energy_forces(x)
@@ -268,11 +275,15 @@ class Dynamics:
         return mx.where(self.cmask, vo.reshape(B, N, 3), v)
 
     def _advance(self, x, v, f):
+        x2, v, self.key = self._advance_compiled(x, v, f, self.key)
+        return x2, v
+
+    def _advance_with_key(self, x, v, f, key):
         dt = self.dt
         v = self.rattle_v(x, v + dt * f * self.inv_m[None, :, None])
         x1 = x + 0.5 * dt * v
-        self.key, sub = mx.random.split(self.key)
-        v = self.a * v + np.sqrt(1.0 - self.a**2) * self.sqrt_kt_m * mx.random.normal(v.shape, key=sub)
+        key, sub = mx.random.split(key)
+        v = self.a * v + float(np.sqrt(1.0 - self.a**2)) * self.sqrt_kt_m * mx.random.normal(v.shape, key=sub)
         v = self.rattle_v(x1, v)  # thermostat noise along a constraint must not survive the step
         x2u = x1 + 0.5 * dt * v
         x2 = self.shake(x2u, x)
@@ -280,7 +291,7 @@ class Dynamics:
         # AVERAGE of the pre- and post-noise velocities, which halves the thermostat noise every
         # step: measured <T> 225 K for a 298 K target before this fix.
         v = self.rattle_v(x2, v + (x2 - x2u) / dt)
-        return x2, v
+        return x2, v, key
 
     def step(self, x, v, f, box, nbr, nnb):
         x2, v = self._advance(x, v, f)

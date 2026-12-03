@@ -41,7 +41,7 @@ class Alchemy:
         er, fr = ff.pme_energy_forces_fused(self.pme, x, box, qb=qb)
         eb, fb = self.bonded.energy_forces(x, qb=qb, lam_e=lam_e, exc_solute=self.exc_solute)
         v = box[:, 0] * box[:, 1] * box[:, 2]
-        self_e = -ff.ONE_4PI_EPS0 * t.alpha / np.sqrt(np.pi) * (qb * qb).sum(-1)
+        self_e = float(-ff.ONE_4PI_EPS0 * t.alpha / np.sqrt(np.pi)) * (qb * qb).sum(-1)
         disp = (self.e_disp_solvent + lam_s * self.e_tail_solute) * t.v0 / v
         return ed + er + eb + self_e + disp, fd + fr + fb
 
@@ -55,6 +55,9 @@ class AlchemicalDynamics(Dynamics):
         self.lam_s_ladder = mx.array(np.asarray(lam_s, np.float32))
         self.lam_e_ladder = mx.array(np.asarray(lam_e, np.float32))
         self.set_states(state_of)
+        self._alchemical_compiled = mx.compile(
+            lambda x, box, nbr, nnb, lam_s, lam_e: self.al.energy_forces(x, box, nbr, nnb, self.maxnb, lam_s, lam_e)
+        )
 
     def set_states(self, state_of):
         self.state_of = np.asarray(state_of)
@@ -62,7 +65,7 @@ class AlchemicalDynamics(Dynamics):
         self.lam_s, self.lam_e = self.lam_s_ladder[idx], self.lam_e_ladder[idx]
 
     def forces(self, x, box, nbr, nnb):
-        return self.al.energy_forces(x, box, nbr, nnb, self.maxnb, self.lam_s, self.lam_e)
+        return self._alchemical_compiled(x, box, nbr, nnb, self.lam_s, self.lam_e)
 
     def reduced_energies_all_states(self, x, box, nbr, nnb, kT):
         """u[b, k] = E(x_b at state k) / kT for every box b and state k (one batched call)."""
@@ -74,5 +77,5 @@ class AlchemicalDynamics(Dynamics):
         nn = mx.repeat(nnb.reshape(B, -1), K, axis=0).reshape(-1)
         ls = mx.tile(self.lam_s_ladder, (B,))
         le = mx.tile(self.lam_e_ladder, (B,))
-        e, _ = self.al.energy_forces(xs, bs, nb, nn, self.maxnb, ls, le)
+        e, _ = self._alchemical_compiled(xs, bs, nb, nn, ls, le)
         return (e / kT).reshape(B, K)
