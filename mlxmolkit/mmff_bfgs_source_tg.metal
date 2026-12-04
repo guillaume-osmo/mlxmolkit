@@ -161,7 +161,24 @@
     float sum_sq = tg_reduce_sum(tg_reduce, tid, tg_size);
     float max_step = MAX_STEP_FACTOR * max(sqrt(sum_sq), (float)n_terms);
 
+    // Apply the same gradient criterion to the starting point and accepted steps.
+    #define PAR_GRAD_CONVERGED(RESULT) \
+        { \
+            float local_grad_test = 0.0f; \
+            for (int i = (int)tid; i < n_terms; i += (int)tg_size) { \
+                float component = abs(my_grad[i]) * max(abs(my_pos[i]), 1.0f); \
+                local_grad_test = max(local_grad_test, isfinite(component) ? component : INFINITY); \
+            } \
+            float max_grad = tg_reduce_max_v(local_grad_test, tg_reduce, tid, tg_size); \
+            RESULT = isfinite(energy) && max_grad / max(energy * grad_scale_l, 1.0f) < grad_tol; \
+        }
+
     int status = 1;  // per lane: every lane takes the same decisions
+    if (max_iters > 0) {
+        bool converged;
+        PAR_GRAD_CONVERGED(converged);
+        if (converged) status = 0;
+    }
 
     // ---- Main BFGS loop ----
     for (int iter = 0; iter < max_iters && status == 1; iter++) {
@@ -182,9 +199,7 @@
 
         // Slope = dir . grad (parallel dot — all threads get same result)
         float slope = parallel_dot(my_dir, my_grad, n_terms, tid, tg_size, tg_reduce);
-        if (slope >= 0.0f) {
-            status = 0; break;
-        }
+        if (!isfinite(slope) || slope >= 0.0f) break;
 
         // Lambda min (parallel max reduction)
         float local_test_max = 0.0f;
@@ -203,14 +218,11 @@
         float lam = 1.0f;
         float prev_lam = 1.0f;
         float prev_e = old_energy;
-        bool ls_done = false;
+        bool step_accepted = false;
+        bool trial_gradient_ready = false;
 
-        for (int ls = 0; ls < MAX_LS_ITERS && !ls_done; ls++) {
-            if (lam < lambda_min) {
-                parallel_copy(my_pos, my_old_pos, n_terms, tid, tg_size);
-                ls_done = true;
-                break;
-            }
+        for (int ls = 0; ls < MAX_LS_ITERS && !step_accepted; ls++) {
+            if (lam < lambda_min) break;
 
             // Trial position (parallel)
             for (int i = (int)tid; i < n_terms; i += (int)tg_size)
@@ -221,10 +233,35 @@
             float trial_e;
             PAR_COMPUTE_E(trial_e);
 
-            // Armijo condition — all threads evaluate identically
-            if (trial_e - old_energy <= FUNCTOL * lam * slope) {
+            float delta_e = trial_e - old_energy;
+            bool accept = delta_e <= FUNCTOL * lam * slope;
+            // Evaluate approximate Wolfe only when FP32 energy cannot settle the test.
+            // The energy and predicted decrease are unscaled. Both slopes use
+            // the scale of the gradient at the start of the line search.
+            float energy_noise = 1.6e-6f * (fabs(old_energy) + 8.0f);
+            if (!accept && isfinite(delta_e) && fabs(delta_e) <= energy_noise
+                && -lam * slope <= 4.0f * energy_noise * grad_scale_l) {
+                parallel_copy(my_dgrad, my_grad, n_terms, tid, tg_size);
+#if GRAD_MODE == 1
+                MMFF_PAR_GRADIENT();
+#else
+                // Lane zero writes the entire raw gradient in serial mode.
+                threadgroup_barrier(mem_flags::mem_device);
+                float unused_energy = 0.0f;
+                SEQ_COMPUTE_EG(unused_energy);
+#endif
+                float trial_slope = parallel_dot(my_dir, my_grad, n_terms, tid, tg_size, tg_reduce) * grad_scale_l;
+                accept = isfinite(trial_slope)
+                         && trial_slope >= 0.9f * slope && trial_slope <= -0.8f * slope;
+                if (accept) {
+                    trial_gradient_ready = true;
+                } else {
+                    parallel_copy(my_grad, my_dgrad, n_terms, tid, tg_size);
+                }
+            }
+            if (accept) {
                 energy = trial_e;
-                ls_done = true;
+                step_accepted = true;
             } else {
                 // Cubic interpolation backtrack — pure arithmetic on identical scalars
                 float tmp_lam;
@@ -259,39 +296,34 @@
             }
         }
 
-        if (!ls_done) {
+        if (!step_accepted) {
             parallel_copy(my_pos, my_old_pos, n_terms, tid, tg_size);
+            break;
         }
 
         // xi = pos - old_pos (ALL threads)
         for (int i = (int)tid; i < n_terms; i += (int)tg_size)
             my_old_pos[i] = my_pos[i] - my_old_pos[i];
 
-        // TOLX check (parallel max)
-        float local_tolx = 0.0f;
-        for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
-            float tv = abs(my_old_pos[i]) / max(abs(my_pos[i]), 1.0f);
-            if (tv > local_tolx) local_tolx = tv;
-        }
-        float red_max1 = tg_reduce_max_v(local_tolx, tg_reduce, tid, tg_size);
-        if (red_max1 < TOLX) {
-            status = 0; break;
+        // Approximate Wolfe already saved the old gradient and evaluated the
+        // accepted trial gradient. For an Armijo step, evaluate it now and keep
+        // the line search's tree-reduced energy for the next comparison.
+
+        if (!trial_gradient_ready) {
+            parallel_copy(my_dgrad, my_grad, n_terms, tid, tg_size);
+#if GRAD_MODE != 1
+            threadgroup_barrier(mem_flags::mem_device);
+#endif
         }
 
-        // Save old grad, then recompute the gradient (thread 0). The serial
-        // energy sum is discarded: `energy` already holds the line search's
-        // tree-reduced value at this same geometry, and keeping it is what lets
-        // the next Armijo test compare like with like.
-        for (int i = (int)tid; i < n_terms; i += (int)tg_size) my_dgrad[i] = my_grad[i];
-        threadgroup_barrier(mem_flags::mem_device);
 #if GRAD_MODE == 1
-        MMFF_PAR_GRADIENT();
+        if (!trial_gradient_ready) { MMFF_PAR_GRADIENT(); }
         {
             grad_scale_l = scale_grad_parallel(my_grad, n_terms, grad_scale_l, tid, tg_size, tg_reduce);
         }
 #else
         float seq_e = 0.0f;
-        SEQ_COMPUTE_EG(seq_e);
+        if (!trial_gradient_ready) { SEQ_COMPUTE_EG(seq_e); }
         if (tid == 0) {
             float grad_scale = tg_grad_scale_shared;
             scale_grad_serial(my_grad, n_terms, grad_scale, false);
@@ -304,15 +336,11 @@
         for (int i = (int)tid; i < n_terms; i += (int)tg_size) my_dgrad[i] = my_grad[i] - my_dgrad[i];
         threadgroup_barrier(mem_flags::mem_device);
 
-        // Grad convergence check (parallel max)
-        float local_grad_test = 0.0f;
-        for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
-            float tv = abs(my_grad[i]) * max(abs(my_pos[i]), 1.0f);
-            if (tv > local_grad_test) local_grad_test = tv;
-        }
-        float red_max2 = tg_reduce_max_v(local_grad_test, tg_reduce, tid, tg_size);
-        if (red_max2 / max(energy * grad_scale_l, 1.0f) < grad_tol) {
-            status = 0; break;
+        bool converged;
+        PAR_GRAD_CONVERGED(converged);
+        if (converged) {
+            status = 0;
+            break;
         }
 
         // BFGS: hessDGrad = H @ dGrad (ALL threads, parallel rows)
@@ -357,7 +385,8 @@
 #endif
 
         // Keep the updated row element in a register for the direction dot product.
-        if (fac * fac > EPS_GUARD * sum_dg * sum_xi && fac > 0) {
+        if (fac > 0.0f && fae > 0.0f && isfinite(fac) && isfinite(fae)
+            && fac * fac > EPS_GUARD * sum_dg * sum_xi) {
             float fi = 1.0f / fac, fei = 1.0f / fae;
             for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
                 float xi_i = my_old_pos[i], hd_i = my_hess_dg[i];

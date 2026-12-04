@@ -102,8 +102,8 @@ def check_chirality(
     """
     Check that chiral centers have the correct handedness.
 
-    For each chiral atom with CW/CCW tag, verify the sign of the
-    volume formed by its four neighbors matches the expected sign.
+    Verify the signed volume for each CW/CCW tag. For a center with
+    three bonded neighbors, use the center itself as the fourth vertex.
 
     Returns True if all chiral centers are correct.
     """
@@ -116,12 +116,13 @@ def check_chirality(
 
         center = atom.GetIdx()
         neighbors = [n.GetIdx() for n in atom.GetNeighbors()]
-        if len(neighbors) < 4:
+        if len(neighbors) < 3:
             continue
 
-        i1, i2, i3, i4 = neighbors[0], neighbors[1], neighbors[2], neighbors[3]
+        if len(neighbors) == 3:
+            neighbors.append(center)
         pts = []
-        for ni in [i1, i2, i3, i4]:
+        for ni in neighbors[:4]:
             pts.append(coords_3d[(ni + atom_offset) * 3: (ni + atom_offset) * 3 + 3])
 
         v1 = pts[0] - pts[3]
