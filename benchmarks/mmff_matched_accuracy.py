@@ -9,11 +9,12 @@ import numpy as np
 from rdkit import Chem, rdBase
 from rdkit.Chem import rdDistGeom, rdForceFieldHelpers
 
+from benchmarks._stereo import validate_stereo
 from mlxmolkit.mmff_minimize import mmff_minimize_nk
 from mlxmolkit.mmff_params import extract_mmff_params_many
 
 
-# Keep the input entries and order of the historical website benchmark.
+# Keep the original inputs and row order for --fixture historical.
 SMILES_10 = [
     "CC(=O)OC1=CC=CC=C1C(=O)O",  # Aspirin
     "CC(C)CC1=CC=C(C=C1)C(C)C(=O)O",  # Ibuprofen
@@ -52,13 +53,13 @@ SMILES_50 = SMILES_10 + [
     "CC(C)C1=CC=CC=C1",  # Isopropylbenzene
     "OC(=O)CC(O)(CC(=O)O)C(=O)O",  # Citric acid
     "C1=CC=C(C=C1)N1C=CC=C1",  # 1-Phenylpyrrole
-    "CC(=O)OC1CC2CCC1C2",  # Bornyl acetate
+    "CC(=O)OC1CC2CCC1C2",  # Norbornyl acetate
     "CC(C)=CCCC(C)=CCO",  # Geraniol
     "CC(C)=CCCC(C)=CC=O",  # Citral
     "CC1=CCC(CC1)C(C)=C",  # Limonene
     "C1CC2CCCCC2CC1",  # Decalin
     "OC(=O)C1CC1",  # Cyclopropanecarboxylic
-    "CC1(C)CC1C(=O)O",  # Chrysanthemic acid
+    "CC1(C)CC1C(=O)O",  # 2,2-Dimethylcyclopropane-1-carboxylic acid
     "OC1=CC=C(C=C1)CC1=CC=C(O)C=C1",  # 4,4'-Bisphenol F
     "CC=CC(=O)O",  # Crotonic acid
     "C=CC(=O)O",  # Acrylic acid
@@ -70,16 +71,34 @@ SMILES_50 = SMILES_10 + [
     "OC(=O)C=CC1=CC=CC=C1",  # Cinnamic acid
 ]
 
+# Use the named stereoisomers, keeping the historical atom order. Entries
+# such as citral and unspecified ibuprofen still use their original SMILES.
+_STEREO_CORRECTIONS = {
+    # PubChem CID 6013, testosterone
+    "CC12CCC3C(CCC4=CC(=O)CCC34C)C1CCC2O": "C[C@]12CC[C@H]3[C@@H](CCC4=CC(=O)CC[C@]34C)[C@@H]1CC[C@@H]2O",
+    # PubChem CIDs 637566, 637090 and 444539
+    "CC(C)=CCCC(C)=CCO": "CC(C)=CCC/C(C)=C/CO",  # Geraniol
+    "CC=CC(=O)O": "C/C=C/C(=O)O",  # (E)-Crotonic acid
+    "OC(=O)C=CC1=CC=CC=C1": "OC(=O)/C=C/C1=CC=CC=C1",  # (E)-Cinnamic acid
+}
+FIXTURES = {
+    "current": [_STEREO_CORRECTIONS.get(smiles, smiles) for smiles in SMILES_50],
+    "historical": SMILES_50,
+}
 
-def _embed(conformers):
+
+def _embed(conformers, *, fixture="current"):
     params = rdDistGeom.ETKDGv3()
     params.randomSeed = 42
     params.useRandomCoords = True
+    params.enforceChirality = True
     mols = []
-    for smiles in SMILES_50:
-        mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    for smiles in FIXTURES[fixture]:
+        template = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        mol = Chem.Mol(template)
         if len(rdDistGeom.EmbedMultipleConfs(mol, conformers, params)) != conformers:
             raise RuntimeError(f"ETKDG did not return {conformers} conformers for {smiles}")
+        validate_stereo(template, mol, "RDKit ETKDGv3")
         mols.append(mol)
     return mols
 
@@ -125,11 +144,13 @@ def main():
     parser.add_argument("--conformers", type=int, default=50, help="Conformers per input entry")
     parser.add_argument("--threads", type=int, default=14, help="Threads for the RDKit reference")
     parser.add_argument("--repeats", type=int, default=5, help="Timed runs per method after warm-up")
+    parser.add_argument("--fixture", choices=tuple(FIXTURES), default="current",
+                        help="Use the corrected stereo or reproduce the original input entries")
     args = parser.parse_args()
     if min(args.conformers, args.threads, args.repeats) <= 0:
         parser.error("conformers, threads and repeats must be positive")
 
-    starts = _embed(args.conformers)
+    starts = _embed(args.conformers, fixture=args.fixture)
     methods = {"RDKit": lambda mols: _rdkit(mols, args.threads), "Metal BFGS": _metal}
     times = {name: [] for name in methods}
     endpoints = {}
@@ -143,10 +164,14 @@ def main():
                 times[name].append(elapsed)
             endpoints[name] = batch
 
+    for name, batch in endpoints.items():
+        for template, result in zip(starts, batch):
+            validate_stereo(template, result, name)
     scores = {name: _score(starts, batch) for name, batch in endpoints.items()}
     energy_tolerance = 0.1
     reference_energies = scores["RDKit"][0]
     print(f"RDKit {rdBase.rdkitVersion}, {len(starts)} entries × {args.conformers} conformers")
+    print(f"Fixture: {args.fixture}")
     print("ΔE = endpoint energy minus RDKit endpoint energy (kcal/mol)")
     for name, (energies, gradients) in scores.items():
         delta = energies - reference_energies

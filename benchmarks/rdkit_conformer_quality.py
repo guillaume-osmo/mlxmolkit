@@ -8,6 +8,7 @@ import numpy as np
 from rdkit import Chem, rdBase
 from rdkit.Chem import rdDistGeom, rdForceFieldHelpers, rdMolAlign
 
+from benchmarks._stereo import validate_stereo
 from mlxmolkit import generate_conformers_nk
 from mlxmolkit.mmff_minimize import mmff_minimize_nk
 from mlxmolkit.mmff_params import extract_mmff_params
@@ -31,18 +32,6 @@ def _with_coordinates(template, positions):
         conf.SetPositions(np.asarray(xyz, dtype=np.float64))
         mol.AddConformer(conf, assignId=True)
     return mol
-
-
-def _validate_stereo(template, mol):
-    expected = dict(Chem.FindMolChiralCenters(template))
-    if not expected:
-        return
-    copy = Chem.Mol(mol)
-    for conf in copy.GetConformers():
-        Chem.AssignStereochemistryFrom3D(copy, confId=conf.GetId(), replaceExistingTags=True)
-        actual = dict(Chem.FindMolChiralCenters(copy))
-        if any(actual.get(index) != label for index, label in expected.items()):
-            raise RuntimeError(f"Conformer {conf.GetId()} changed the specified stereochemistry")
 
 
 def _rdkit_starts(template, count, seed):
@@ -100,8 +89,12 @@ def _benchmark(smiles, count, seeds):
         )
         probe_final = _with_coordinates(template, xyz.reshape(count, -1, 3))
         paired_final = _rdkit_optimize(probe)
-        for mol in (reference, reference_final, control_final, probe, probe_final, paired_final):
-            _validate_stereo(template, mol)
+        for stage, mol in (
+            ("RDKit ETKDGv2", reference), ("RDKit MMFF94", reference_final),
+            ("RDKit MMFF94 control", control_final), ("Metal ETKDGv2", probe),
+            ("Metal MMFF94", probe_final), ("RDKit MMFF94 on Metal starts", paired_final),
+        ):
+            validate_stereo(template, mol, stage)
 
         probe_e = _energies(probe_final)
         ref_e = _energies(reference_final)

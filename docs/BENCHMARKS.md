@@ -11,7 +11,10 @@ All measurements on Apple M3 Max unless stated.
 
 ## Packed Metal MMFF vs RDKit
 
-Seven warm runs on an Apple M3 Max using RDKit 2026.09.2 and MLX 0.32.5.
+The table below records seven warm runs on an Apple M3 Max using RDKit
+2026.09.2 and MLX 0.32.5 with the original input list. The list has 50 entries
+and 49 unique molecular graphs. The original SMILES left the stereochemistry
+of testosterone, geraniol, crotonic acid and cinnamic acid unspecified.
 Each method starts from a fresh copy of the same 2,500 ETKDG conformers
 (50 input entries × 50 conformers, 9–49 atoms). Metal time includes
 parameter extraction, packing, minimization and coordinate writeback.
@@ -32,7 +35,23 @@ kcal/mol/Å. The packed run took 45% less wall time on this fixture and left
 higher residual gradients.
 
 ```sh
-python -m benchmarks.mmff_matched_accuracy --repeats 7
+python -m benchmarks.mmff_matched_accuracy --fixture historical --repeats 7
+```
+
+The default fixture uses explicit stereochemistry for those four named
+compounds while retaining deliberately unspecified inputs such as citral.
+The benchmark checks specified tetrahedral and alkene stereochemistry from
+the coordinates after embedding and after each method's optimization.
+These checks run outside the timed region.
+
+On December 4, 2026, seven warm runs of the corrected fixture measured
+**287.16 ms** for the guarded Metal line search and **541.59 ms** for RDKit
+with 14 threads. Of 2,500 Metal endpoints, **2,490** were within ±0.1 kcal/mol
+of RDKit, **5** were higher and **5** were lower. All specified stereochemistry
+checks passed at embedding and at both endpoints.
+
+```sh
+python -m benchmarks.mmff_matched_accuracy --fixture current --repeats 7
 ```
 
 ---
