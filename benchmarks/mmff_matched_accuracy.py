@@ -59,7 +59,7 @@ SMILES_50 = SMILES_10 + [
     "C1CC2CCCCC2CC1",  # Decalin
     "OC(=O)C1CC1",  # Cyclopropanecarboxylic
     "CC1(C)CC1C(=O)O",  # Chrysanthemic acid
-    "OC1=CC=C(C=C1)CC1=CC=C(O)C=C1",  # BPA
+    "OC1=CC=C(C=C1)CC1=CC=C(O)C=C1",  # 4,4'-Bisphenol F
     "CC=CC(=O)O",  # Crotonic acid
     "C=CC(=O)O",  # Acrylic acid
     "CC(=O)OCC",  # Ethyl acetate
