@@ -23,9 +23,13 @@ Embedding and independent RDKit rescoring are outside both timings.
 | Packed Metal BFGS | 500 | 300.29 ms | 2,441 / 2,500 | 0.09888 | 0.06724 / 0.21340 |
 
 Energy differences compare the RDKit MMFF94 energies of both methods' final
-coordinates. The gradient figures summarize each conformer's maximum per-atom
-Euclidean gradient norm in kcal/mol/Å. The packed run took 45% less wall time
-on this fixture and left higher residual gradients.
+coordinates. The absolute tolerance measures agreement with RDKit's endpoint.
+The benchmark also counts endpoints above and below RDKit's energy separately.
+A lower-energy endpoint can represent a better MMFF94 minimum when it preserves
+the intended stereochemistry and has small residual gradients. The gradient
+figures summarize each conformer's maximum per-atom Euclidean gradient norm in
+kcal/mol/Å. The packed run took 45% less wall time on this fixture and left
+higher residual gradients.
 
 ```sh
 python -m benchmarks.mmff_matched_accuracy --repeats 7

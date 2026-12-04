@@ -144,12 +144,21 @@ def main():
             endpoints[name] = batch
 
     scores = {name: _score(starts, batch) for name, batch in endpoints.items()}
+    energy_tolerance = 0.1
+    reference_energies = scores["RDKit"][0]
     print(f"RDKit {rdBase.rdkitVersion}, {len(starts)} entries × {args.conformers} conformers")
+    print("ΔE = endpoint energy minus RDKit endpoint energy (kcal/mol)")
     for name, (energies, gradients) in scores.items():
-        delta = np.abs(energies - scores["RDKit"][0])
+        delta = energies - reference_energies
+        finite_delta = delta[np.isfinite(delta)]
+        within = np.count_nonzero(np.abs(finite_delta) <= energy_tolerance)
+        higher = np.count_nonzero(finite_delta > energy_tolerance)
+        lower = np.count_nonzero(finite_delta < -energy_tolerance)
         print(
-            f"{name:10} {median(times[name]):.2f} ms | within 0.1 kcal/mol "
-            f"{np.count_nonzero(delta <= 0.1)}/{len(energies)} | mean |ΔE| {delta.mean():.5f} | "
+            f"{name:10} {median(times[name]):.2f} ms | within {energy_tolerance:g} kcal/mol "
+            f"{within}/{len(energies)} | higher by >{energy_tolerance:g} {higher} | "
+            f"lower by >{energy_tolerance:g} {lower} | nonfinite {delta.size - finite_delta.size} | "
+            f"mean |ΔE| {np.abs(delta).mean():.5f} | "
             f"gradient p95/max {np.quantile(gradients, 0.95):.5f}/{gradients.max():.5f} kcal/mol/Å"
         )
 
