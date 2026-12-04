@@ -6,7 +6,7 @@ from rdkit.Chem import AllChem, rdForceFieldHelpers
 
 from mlxmolkit.mmff_energy_mlx import mmff_energy_batch, params_to_mlx
 from mlxmolkit.mmff_minimize import mmff_minimize_nk
-from mlxmolkit.mmff_params import extract_mmff_params
+from mlxmolkit.mmff_params import MMFFParams, extract_mmff_params
 
 
 def _optimized_mol(smiles: str) -> Chem.Mol:
@@ -29,7 +29,7 @@ def test_mmff_minimize_nk_initial_energy_matches_mlx_energy():
     mmff_params = extract_mmff_params(mol)
 
     expected = mmff_energy_batch(params_to_mlx(mmff_params), mx.array(pos[None, :, :]))
-    _, got, _ = mmff_minimize_nk(
+    _, got, converged = mmff_minimize_nk(
         [mmff_params],
         [1],
         pos.reshape(-1),
@@ -39,6 +39,44 @@ def test_mmff_minimize_nk_initial_energy_matches_mlx_energy():
     mx.eval(expected)
 
     np.testing.assert_allclose(got, np.asarray(expected), atol=1.0e-3)
+    assert not converged[0]
+
+
+def test_bfgs_accepts_a_start_within_the_gradient_tolerance():
+    bond = MMFFParams(
+        n_atoms=2,
+        bond_idx1=np.array([0], dtype=np.int32),
+        bond_idx2=np.array([1], dtype=np.int32),
+        bond_kb=np.array([0.5], dtype=np.float32),
+        bond_r0=np.array([1.5], dtype=np.float32),
+    )
+    start = np.array([0, 0, 0, 1.501, 0, 0], dtype=np.float32)
+
+    output, energy, converged = mmff_minimize_nk([bond], [1], start, max_iters=1, grad_tol=0.1)
+
+    assert converged[0]
+    assert energy[0] > 0.0
+    np.testing.assert_array_equal(output, start)
+
+
+def test_bfgs_resolves_an_allyl_acetate_line_search_stall():
+    mol = Chem.AddHs(Chem.MolFromSmiles('CC(=O)OCC=C'))
+    embed = AllChem.ETKDGv3()
+    embed.randomSeed = 42
+    embed.useRandomCoords = True
+    conf_id = int(AllChem.EmbedMultipleConfs(mol, 5, embed)[4])
+    start = mol.GetConformer(conf_id).GetPositions().ravel()
+    props = rdForceFieldHelpers.MMFFGetMoleculeProperties(mol)
+    reference = rdForceFieldHelpers.MMFFGetMoleculeForceField(mol, props, confId=conf_id)
+
+    output, _, converged = mmff_minimize_nk([extract_mmff_params(mol)], [1], start)
+
+    coords = tuple(output.astype(np.float64))
+    force = np.linalg.norm(np.asarray(reference.CalcGrad(coords)).reshape(-1, 3), axis=1)
+    assert converged[0]
+    assert force.max() < 0.005
+    assert reference.Minimize(maxIts=1000) == 0
+    assert reference.CalcEnergy(coords) == pytest.approx(reference.CalcEnergy(), abs=0.1)
 
 
 def test_mmff_minimize_nk_aspirin_remains_in_rdkit_energy_range():

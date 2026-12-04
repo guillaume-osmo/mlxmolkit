@@ -341,6 +341,9 @@ def mmff_minimize_nk(
     Returns
     -------
     out_pos, energies, converged
+        In full BFGS, convergence requires the gradient to meet ``grad_tol``.
+        A line search that stalls returns the last accepted geometry and a
+        false convergence flag.
     """
     if isinstance(max_iters, bool) or not isinstance(max_iters, Integral) or max_iters < 0:
         raise ValueError("max_iters must be a non-negative integer")
