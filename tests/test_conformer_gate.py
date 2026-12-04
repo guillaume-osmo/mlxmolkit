@@ -9,6 +9,7 @@ from rdkit.Chem import rdDistGeom  # noqa: E402
 
 from mlxmolkit import conformer_gate as cg  # noqa: E402
 from mlxmolkit.dg_extract import extract_dg_params, get_bounds_matrix  # noqa: E402
+from mlxmolkit.stereo_checks import run_stage3_checks  # noqa: E402
 
 CAMPHOR = "C[C@@]12CC[C@@H](C1(C)C)CC2=O"
 SULFOXIDE = "Cc1ccc([S@@](C)=O)cc1"
@@ -55,6 +56,27 @@ def test_mirror_image_fails_chirality(smi):
     res = _final(params, mirrored)
     assert (res.cause == cg.EmbedFailureCause.CHECK_CHIRAL_CENTERS2).all()
     assert not res.stereo_ok.any()
+
+
+@pytest.mark.parametrize("smi", [SULFOXIDE, CAMPHOR])
+def test_legacy_gate_preserves_rdkit_handedness(smi):
+    mol, _ = _prepare(smi)
+    bounds = get_bounds_matrix(mol)
+    xyz, = _rdkit_conformers(mol, n=1)
+    expected = Chem.FindMolChiralCenters(mol)
+    assert expected
+    opposite = {"R": "S", "S": "R"}
+
+    for mirrored in (False, True):
+        coords = xyz * np.array([-1.0, 1.0, 1.0]) if mirrored else xyz
+        probe = Chem.Mol(mol)
+        Chem.RemoveStereochemistry(probe)
+        probe.GetConformer().SetPositions(coords)
+        Chem.AssignStereochemistryFrom3D(probe, replaceExistingTags=True)
+        oracle_tags = [(idx, opposite[tag] if mirrored else tag) for idx, tag in expected]
+        assert Chem.FindMolChiralCenters(probe) == oracle_tags
+        packed = np.concatenate([np.zeros((1, 3)), coords]).ravel()
+        assert run_stage3_checks(packed, mol, bounds, atom_offset=1) == (not mirrored)
 
 
 def test_selection_mirrors_rdkit():
