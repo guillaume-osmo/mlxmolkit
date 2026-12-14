@@ -230,3 +230,29 @@ def test_pose_update_rejects_invalid_trials_and_freezes_finished_rows():
     assert (result.status[1:3] == LINE_SEARCH_FAILED).all()
     for key, value in vars(baseline).items():
         np.testing.assert_array_equal(getattr(result, key), value, err_msg=key)
+
+
+@pytest.mark.parametrize("m", [1, 3, 10])
+def test_ordered_pose_direction_matches_mlx_solver(m):
+    """Even small errors in the two loops can change later line searches."""
+    from functools import partial
+
+    from mlxmolkit._pose_direction import pose_direction
+    from mlxmolkit.batch_lbfgs import lbfgs_batch
+
+    rng = np.random.default_rng(142)
+    x = rng.normal(size=(1027, 6)).astype(np.float32)
+    x[::7] = 0
+    weights = mx.array(rng.uniform(0.25, 12, size=x.shape), dtype=mx.float32)
+
+    def objective(v):
+        return mx.sum(v * v * weights, axis=1), 2 * weights * v
+
+    opts = dict(m=m, max_iters=28, max_step=0.3, _pose_update=True)
+    reference = lbfgs_batch(objective, x, **opts)
+    actual = lbfgs_batch(
+        objective, x, _direction_fn=partial(pose_direction, ordered=True), **opts
+    )
+    assert reference.n_iters.max() > m
+    for field, expected in vars(reference).items():
+        np.testing.assert_array_equal(getattr(actual, field), expected, err_msg=field)

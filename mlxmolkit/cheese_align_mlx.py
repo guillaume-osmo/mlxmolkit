@@ -577,10 +577,10 @@ def _align_chunk(
             return mx.compile(fn) if compile_pose else fn
 
         step_fun = partial(fun_fused, row_pair=row_pair)
-        if use_pose_kernels:
+        if use_pose_kernels or backend == "fused_state":
             from ._pose_direction import pose_direction
 
-            direction_fn = pose_direction
+            direction_fn = partial(pose_direction, ordered=backend == "fused_state")
             # Compiling the ESP graph slowed combined overlays on M3 Max.
             if compile_pose:
                 step_fun = mx.compile(step_fun)

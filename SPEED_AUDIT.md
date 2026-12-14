@@ -385,3 +385,39 @@ All 12 fields matched by shape, dtype and exact numerical value for all
 128,000 unique pairs under each objective. All pairs converged and each
 call took 70 evaluations. The observations apply to these workloads and
 this MLX/device combination. Timings can vary between sessions.
+
+## Ordered six-coordinate L-BFGS direction
+
+The `fused_state` backend now computes the two-loop direction in a Metal
+kernel. MLX 0.31.2 on M3 Max rounded each float32 product before summing
+the six coordinates left to right in the reference calculation. Disabling
+contraction and reassociation in this kernel keeps the reductions and
+vector updates in that order. The other backends retain their prior math.
+
+With 128,000 random directions and history lengths 0 through 10, the
+compiled MLX recursion averaged 2.613 ms and the ordered Metal kernel
+0.204 ms over 25 calls. Outputs matched exactly. This microbenchmark
+isolates the direction calculation, excluding the objective and line search.
+
+### Four-target results against d2f2fa5
+
+Both versions used `fused_state` including the specialized rotation products.
+The ordered kernel was the only solver change. We checked the same four
+32,000-pair validation sets and their identity-order hashes. One warm-up per
+backend, target and mode preceded four timed repetitions with alternating
+backend order. These are median pairs/s excluding input preparation.
+
+| Target | Shape previous | Shape ordered | Combined previous | Combined ordered |
+|---|---:|---:|---:|---:|
+| FEN1 | 44,086 | 49,545 | 42,960 | 46,978 |
+| GBA | 45,837 | 51,723 | 45,630 | 51,885 |
+| VDR | 44,969 | 51,391 | 43,772 | 48,792 |
+| PKM2 | 44,890 | 50,837 | 43,577 | 49,134 |
+
+Summed timed calls took 23.083 s before and 20.493 s after. Throughput
+improved 13.4% for shape, 11.9% for combined and 12.6% overall. Both versions
+ran faster than in the earlier session. Compare only paired measurements
+from this run. All 32 timed comparisons and eight warm-up comparisons
+matched exactly on all 12 fields, including dtype and shape. This covers
+128,000 unique molecular pairs evaluated under both objectives. The results
+are specific to this MLX version and device.
