@@ -136,3 +136,36 @@ The harness lives outside the repository, in a scratch directory, and is not com
 Gradient correctness is pinned in `tests/test_cheese_align_fused.py`, which cross-checks the
 hand-derived kernel gradient against autodiff at random rotations and translations for both
 channels.
+
+## Follow-up to #22 — rigid-pose L-BFGS
+
+Select `backend="fused_metal"` on `align_cheese_batch` to run the six-coordinate
+L-BFGS recursion and line-search decisions on Metal. At existing completion
+checks, batches with at least 1,024 poses drop finished rows once at least
+two thirds have stopped. The solver restores original row order before
+choosing a winning start. Dot products and safeguarded backtracking interpolation
+stay in MLX on the GPU. Moving interpolation into the custom kernel changed
+some winning starts in testing. The default remains `fused`.
+
+The M3 Max rerun used the first ALDH1 molecule against all 4,000 conformers
+including itself, four inertial starts, Gasteiger charges and electrostatic
+weight 1.0. Median pairs/s over three timed calls after one warm-up, rotating
+backend order and excluding input preparation, were as follows.
+
+| Backend | Shape | Combined |
+|---|---:|---:|
+| fused (#22) | 1,797 | 1,796 |
+| fused_compact | 2,837 | 2,834 |
+| fused_metal | 3,276 | 2,858 |
+
+All returned fields matched between compact and Metal. The extra combined
+gain over compaction was only 0.8% in this run and may be timing noise.
+Relative to #22 the maximum absolute objective differences were 7.46e-7
+for shape and 4.18e-7 for combined, with different winning starts in
+16 and 21 pairs respectively. A close score does not guarantee the same pose.
+These checks measure agreement on one library, not enrichment or docking accuracy.
+
+Run `PYTHONPATH=. python tools/benchmark_pose_metal.py 4000 lib4000.sdf 3`
+with the audit SDF. Each row lists objective, trial (zero is warm-up), backend,
+pairs/s, evaluation count, changed fields, maximum objective difference and
+number of changed starts relative to the compact warm-up.

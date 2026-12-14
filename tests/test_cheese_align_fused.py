@@ -160,6 +160,8 @@ def test_backends_reach_the_same_overlays(setup):
     for optimize, weight in (("shape", None), ("combined", 1.0)):
         config = cheese.CheeseAlignmentConfig(optimize=optimize, electrostatic_weight=weight)
         fused = align_cheese_batch(probe, reference, config=config, backend="fused")
+        fast = align_cheese_batch(probe, reference, config=config, backend="fused_lbfgs")
+        np.testing.assert_allclose(fast.objective, fused.objective, atol=1e-5)
         auto = align_cheese_batch(probe, reference, config=config, backend="autodiff")
         assert np.allclose(fused.shape, auto.shape, atol=2e-3), optimize
         assert np.allclose(fused.combined, auto.combined, atol=2e-3), optimize
@@ -201,3 +203,50 @@ def test_padding_is_dropped_not_carried(setup):
         mx.eval(so)
         batch.__dict__.setdefault("_so", float(so[0]))
     assert small.__dict__["_so"] == pytest.approx(padded.__dict__["_so"], rel=1e-5)
+
+
+def test_pose_direction_mixed_history():
+    """Compare all history lengths against dense inverse BFGS updates."""
+    from mlxmolkit._pose_direction import pose_direction
+
+    rng = np.random.default_rng(42)
+    g = rng.normal(size=(11, 6))
+    s = rng.normal(size=(11, 10, 6))
+    y = s * np.arange(1, 7)
+    rho = 1 / (s * y).sum(axis=-1)
+    actual = pose_direction(
+        *(mx.array(x, dtype=mx.float32) for x in (g, s, y, rho)),
+        mx.arange(11, dtype=mx.int32),
+    )
+    expected = []
+    for i in range(11):
+        h = np.eye(6)
+        if i:
+            h *= (s[i, 0] @ y[i, 0]) / (y[i, 0] @ y[i, 0])
+        for j in reversed(range(i)):
+            v = np.eye(6) - rho[i, j] * np.outer(s[i, j], y[i, j])
+            h = v @ h @ v.T + rho[i, j] * np.outer(s[i, j], s[i, j])
+        expected.append(-h @ g[i])
+    np.testing.assert_allclose(np.asarray(actual), expected, atol=2e-6)
+
+
+@pytest.mark.parametrize("backend", ["fused_compact", "fused_metal"])
+def test_active_pose_order_and_history(setup, backend):
+    mols, charges, _, _ = setup
+    # A non-contiguous majority of self pairs finishes early. Vary both
+    # sides to exercise the original pair IDs after gathering active rows.
+    i = np.arange(300) % len(mols)
+    j = i.copy()
+    j[::5] = (j[::5] + 1) % len(mols)
+
+    def batch(ids):
+        return cheese.cheese_batch_from_rdkit_mols(
+            [mols[k] for k in ids], [charges[k] for k in ids]
+        )
+
+    p, r = batch(i), batch(j)
+    cfg = cheese.CheeseAlignmentConfig(optimize="combined", electrostatic_weight=1.)
+    baseline = align_cheese_batch(p, r, config=cfg, backend="fused_lbfgs")
+    result = align_cheese_batch(p, r, config=cfg, backend=backend)
+    for key, value in vars(baseline).items():
+        np.testing.assert_array_equal(getattr(result, key), value, err_msg=key)

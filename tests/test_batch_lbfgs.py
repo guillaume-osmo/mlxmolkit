@@ -171,3 +171,62 @@ def test_mmff_lbfgs_batch_matches_each_molecule_alone():
         np.testing.assert_allclose(b.energies, a.energies, atol=2e-4, err_msg=smi)
         np.testing.assert_allclose(b.positions, a.positions, atol=5e-3, err_msg=smi)
     np.testing.assert_array_equal(batch[-1].positions, alone[-1].positions)
+
+
+def test_compaction_preserves_every_solver_row():
+    from mlxmolkit._pose_direction import pose_direction
+    from mlxmolkit.batch_lbfgs import lbfgs_batch
+    import mlx.core as mx
+    import numpy as np
+
+    x = np.zeros((1100, 6), dtype=np.float32)
+    x[::7] = 5
+    weights = mx.array(np.linspace(1, 9, x.size).reshape(x.shape), dtype=mx.float32)
+    sizes = []
+
+    def subset(ids):
+        sizes.append(len(ids))
+        w = weights[ids]
+
+        def quadratic(v):
+            return mx.sum(v * v * w, axis=1), 2 * w * v
+        return quadratic
+
+    fun = subset(mx.arange(len(x)))
+    options = dict(m=3, max_iters=25, max_step=0.5, _direction_fn=pose_direction)
+    baseline = lbfgs_batch(fun, x, **options)
+    result = lbfgs_batch(fun, x, _subset=subset, **options)
+    assert sizes == [1100, len(x[::7])]
+    for key, value in vars(baseline).items():
+        np.testing.assert_array_equal(getattr(result, key), value, err_msg=key)
+    metal = lbfgs_batch(fun, x, _pose_update=True, _subset=subset, **options)
+    for key, value in vars(baseline).items():
+        np.testing.assert_array_equal(getattr(metal, key), value, err_msg=key)
+
+
+def test_pose_update_rejects_invalid_trials_and_freezes_finished_rows():
+    from mlxmolkit._pose_direction import pose_direction
+    from mlxmolkit.batch_lbfgs import lbfgs_batch, LINE_SEARCH_FAILED, CONVERGED
+
+    # One stationary row, two nonfinite trials, and a quadratic requiring
+    # backtracking. A constant gradient on the last row hits the step budget.
+    x = np.zeros((5, 6), dtype=np.float32)
+    x[1:4] = 0.25
+
+    def objective(v):
+        e = 10 * mx.sum(v*v, axis=1)
+        g = 20 * v
+        trial = v[:, 0] != 0.25
+        ids = mx.arange(5)
+        e = mx.where((ids == 1) & trial, float("nan"), e)
+        g = mx.where(((ids == 2) & trial)[:, None], float("inf"), g)
+        return mx.where(ids == 4, v[:, 0], e), mx.where(
+            (ids == 4)[:, None], (mx.arange(6) == 0).astype(mx.float32), g)
+
+    opts = dict(max_iters=5, max_linesearch=3, _direction_fn=pose_direction)
+    baseline = lbfgs_batch(objective, x, **opts)
+    result = lbfgs_batch(objective, x, _pose_update=True, **opts)
+    assert result.status[0] == CONVERGED
+    assert (result.status[1:3] == LINE_SEARCH_FAILED).all()
+    for key, value in vars(baseline).items():
+        np.testing.assert_array_equal(getattr(result, key), value, err_msg=key)
