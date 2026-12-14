@@ -149,7 +149,7 @@ checks, batches with at least 1,024 poses drop finished rows once at least
 two thirds have stopped. The solver restores original row order before
 choosing a winning start. Dot products and safeguarded backtracking interpolation
 stay in MLX on the GPU. Moving interpolation into the custom kernel changed
-some winning starts in testing. The default remains `fused`.
+some winning starts in testing. The default at that point was `fused`.
 
 The M3 Max rerun used the first ALDH1 molecule against all 4,000 conformers
 including itself, four inertial starts, Gasteiger charges and electrostatic
@@ -176,7 +176,7 @@ number of changed starts relative to the compact warm-up.
 
 ## openCHEESE-like rigid overlay at 4k to 32k pairs
 
-Keep `fused` as the default for pose reproducibility. Select `fused_metal`
+Use `fused` as the reference for pose reproducibility. Select `fused_metal`
 explicitly for throughput when occasional differences in pose are acceptable.
 This is a backend comparison, with no external ground truth for binding poses.
 
@@ -226,7 +226,7 @@ PYTHONPATH=. python tools/benchmark_opencheese_scale.py lib4000.sdf --sizes 3200
 With the original L-BFGS direction, the combined discrepancies disappeared
 but one shape loss over 1e-5 remained. Keeping the original uncompiled
 pose function as well eliminated that last discrepancy on these inputs.
-The opt-in `fused_state` backend makes both choices while retaining active
+The `fused_state` backend makes both choices while retaining active
 compaction and Metal state updates.
 
 In one paired run on the eight-probe batch, `fused_state` reached 6,619
@@ -239,3 +239,36 @@ eight-probe command above.
 
 The audit SDF SHA-256 is
 `a0b037982e7783182c0489824f08174ae1a463264fa2627a20083cf786d9888b`.
+
+## Default backend validation on four additional LIT-PCBA targets
+
+The default for `align_cheese_batch` is now `fused_state`. The previous
+`fused` backend remains available explicitly. Both returned exactly equal
+values for all 12 fields, including scores, rotations, translations, starts,
+iteration counts, convergence and evaluation counts on the following inputs.
+This checks numerical agreement on the tested inputs, not binding accuracy.
+
+Each target contributed 8 distinct active probes × 4,000 disjoint inactive
+references from the LIT-PCBA validation split. The harness checks canonical
+isomeric SMILES and rejects repeated unordered pairs even across targets.
+Both objectives use the same 128,000 pairs, four starts and ESP weight 1.
+We used cached RDKit conformers and recomputed Gasteiger charges. Throughput
+is pairs/s for one call per backend and objective on M3 Max (MLX 0.31.2,
+RDKit 2026.03.2). Backend order alternated by target. Input preparation and
+result comparison were excluded. Timings can vary.
+
+| Target | Shape fused | Shape fused_state | Combined fused | Combined fused_state |
+|---|---:|---:|---:|---:|
+| FEN1 | 3,808 | 6,531 | 3,893 | 6,232 |
+| GBA | 4,052 | 6,608 | 4,242 | 6,488 |
+| VDR | 4,166 | 6,725 | 4,197 | 6,504 |
+| PKM2 | 4,264 | 5,694 | 4,318 | 6,179 |
+
+To run the comparison, provide one SDF per target with an integer
+`active` property (1 for active, 0 for inactive). The harness takes the
+first eligible molecules in file order, prints the SHA-256 of each ordered
+list of molecular identities, and exits unsuccessfully on any discrepancy.
+
+```sh
+PYTHONPATH=. python tools/benchmark_opencheese_parity.py FEN1.sdf GBA.sdf VDR.sdf PKM2.sdf
+```

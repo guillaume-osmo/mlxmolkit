@@ -31,7 +31,10 @@ Roshambo. The embedding model is a separate component.
 
 The [GPU overlay benchmark](SPEED_AUDIT.md) measures rigid alignment of
 supplied conformers. It excludes conformer generation and embedding inference.
-Existing Python names such as `align_cheese_batch` are unchanged.
+`align_cheese_batch` defaults to `fused_state`, which keeps the original
+pose arithmetic and uses Metal for solver state updates. Pass
+`backend="fused"` to use the previous default. The more aggressive
+`fused_metal` remains opt-in because it can select different poses.
 
 ## Install
 

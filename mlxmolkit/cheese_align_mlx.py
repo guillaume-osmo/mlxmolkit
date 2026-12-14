@@ -219,7 +219,7 @@ def align_cheese_batch(
     *,
     config: CheeseAlignmentConfig | None = None,
     starts: str = "inertial4",
-    backend: str = "fused",
+    backend: str = "fused_state",
     max_iters: int = 60,
     grad_tol: float = 1.0e-4,
     max_step: float | None = 1.0,
@@ -242,7 +242,9 @@ def align_cheese_batch(
         starts: a key of :data:`START_MODES`. Every start is refined -- there
             is no coarse-score-then-keep-the-best-k stage, because on a GPU the
             extra starts ride along in the batch for free until it is full.
-        backend: ``fused`` (default) computes the value and the pose gradient
+        backend: ``fused_state`` (default) compacts active poses and uses Metal
+            state updates with the original L-BFGS direction and pose arithmetic.
+            ``fused`` computes the value and the pose gradient
             in one Metal kernel, with every atom pair kept in registers;
             ``autodiff`` differentiates the MLX expression instead. They agree
             to float32 and the autodiff path is what the kernel is checked
@@ -253,9 +255,6 @@ def align_cheese_batch(
             ``fused_compact`` removes finished poses at solver checkpoints.
             ``fused_metal`` adds Metal line-search decisions and history
             updates to ``fused_compact``. Interpolation stays in MLX.
-            ``fused_state`` uses the same compaction and Metal state updates
-            with the original L-BFGS direction and uncompiled pose function
-            to reduce rounding differences relative to ``fused``.
         max_iters: accepted L-BFGS steps per start.
         grad_tol: stop a start when its largest gradient component falls below
             this, in units of score per angstrom.

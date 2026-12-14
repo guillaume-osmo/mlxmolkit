@@ -167,12 +167,22 @@ def test_backends_reach_the_same_overlays(setup):
         assert np.allclose(fused.combined, auto.combined, atol=2e-3), optimize
 
 
-def test_fused_backend_is_the_default(setup):
+@pytest.mark.parametrize("mode,metric", [("shape", "carbo"), ("combined", "carbo"),
+                                         ("combined", "tanimoto")])
+def test_default_preserves_fused_results(setup, mode, metric):
+    from inspect import signature
+
+    assert signature(align_cheese_batch).parameters["backend"].default == "fused_state"
     _, _, probe, reference = setup
-    config = cheese.CheeseAlignmentConfig(optimize="shape")
-    default = align_cheese_batch(probe, reference, config=config)
-    fused = align_cheese_batch(probe, reference, config=config, backend="fused")
-    assert np.array_equal(default.shape, fused.shape)
+    config = cheese.CheeseAlignmentConfig(
+        optimize=mode, electrostatic_metric=metric, electrostatic_weight=1.0
+    )
+    # Include a partial last chunk and an iteration-limited result.
+    opts = dict(config=config, chunk=4, max_iters=5)
+    default = align_cheese_batch(probe, reference, **opts)
+    fused = align_cheese_batch(probe, reference, backend="fused", **opts)
+    for field, expected in vars(fused).items():
+        np.testing.assert_array_equal(getattr(default, field), expected, err_msg=field)
 
 
 def test_unknown_backend_is_refused(setup):
