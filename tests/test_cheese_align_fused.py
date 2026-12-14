@@ -230,7 +230,7 @@ def test_pose_direction_mixed_history():
     np.testing.assert_allclose(np.asarray(actual), expected, atol=2e-6)
 
 
-@pytest.mark.parametrize("backend", ["fused_compact", "fused_metal"])
+@pytest.mark.parametrize("backend", ["fused_compact", "fused_metal", "fused_state"])
 def test_active_pose_order_and_history(setup, backend):
     mols, charges, _, _ = setup
     # A non-contiguous majority of self pairs finishes early. Vary both
@@ -246,7 +246,8 @@ def test_active_pose_order_and_history(setup, backend):
 
     p, r = batch(i), batch(j)
     cfg = cheese.CheeseAlignmentConfig(optimize="combined", electrostatic_weight=1.)
-    baseline = align_cheese_batch(p, r, config=cfg, backend="fused_lbfgs")
+    reference = "fused" if backend == "fused_state" else "fused_lbfgs"
+    baseline = align_cheese_batch(p, r, config=cfg, backend=reference)
     result = align_cheese_batch(p, r, config=cfg, backend=backend)
     for key, value in vars(baseline).items():
         np.testing.assert_array_equal(getattr(result, key), value, err_msg=key)

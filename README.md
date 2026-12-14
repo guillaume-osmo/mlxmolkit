@@ -15,10 +15,23 @@ quantum chemistry.
 | **NDDO semi-empirical** | MNDO, RM1, AM1, PM3, PM6, PM7 and corrected variants; scalar and batched SCF, gradients/geometry optimization | `mlxmolkit.nddo` |
 | **xTB** | GFN0/1/2 and g-xTB energies, analytical gradients, ANCOPT geometry optimization, ALPB water solvation | `mlxmolkit.xtb` |
 | **COSMO / COSMO-RS** | σ-profiles, σ-potentials, activity coefficients, solubility in solvent mixtures | `mlxmolkit.xtb` (σ), `mlxmolkit.cosmo` (ddCOSMO) |
-| **Similarity & descriptors** | ERG fingerprints, dense cosine, CHEESE embeddings, Connolly surfaces, dipole atom features | top-level exports |
+| **Similarity & descriptors** | ERG fingerprints, dense cosine, openCHEESE-like overlays and embeddings, Connolly surfaces, dipole atom features | top-level exports |
 
 Measured tables — throughput, memory scaling, quality vs RDKit — are in
 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+
+### openCHEESE-like similarity
+
+MLXMolKit draws on ideas from the CHEESE papers for 3D similarity and for
+learning embeddings from shape and electrostatic scores. This independent
+implementation makes no claim to reproduce the original CHEESE software,
+models or scores exactly. The rigid overlay uses Gaussian shape overlap,
+ESP-Sim electrostatics and principal-axis starts familiar from ROCS and
+Roshambo. The embedding model is a separate component.
+
+The [GPU overlay benchmark](SPEED_AUDIT.md) measures rigid alignment of
+supplied conformers. It excludes conformer generation and embedding inference.
+Existing Python names such as `align_cheese_batch` are unchanged.
 
 ## Install
 
