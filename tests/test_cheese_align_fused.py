@@ -261,3 +261,50 @@ def test_active_pose_order_and_history(setup, backend):
     result = align_cheese_batch(p, r, config=cfg, backend=backend)
     for key, value in vars(baseline).items():
         np.testing.assert_array_equal(getattr(result, key), value, err_msg=key)
+
+
+def test_shape_specialization_keeps_values_and_derivatives(setup):
+    _, _, probe, reference = setup
+    p, _ = pack_align_inputs(probe, centre=True)
+    r, _ = pack_align_inputs(reference)
+    rows = mx.arange(len(probe.coords), dtype=mx.uint32)
+    rotation, translation = _random_poses(len(rows), seed=12)
+    args = (p, r, rows, rotation, translation)
+    full = fused_overlap_pose_grad(*args)
+    shape = fused_overlap_pose_grad(*args, with_esp=False)
+    for i in (0, 2, 3):
+        np.testing.assert_array_equal(np.asarray(shape[i]), np.asarray(full[i]))
+    for i in (1, 4, 5):
+        np.testing.assert_array_equal(np.asarray(shape[i]), 0.0)
+
+
+def test_esp_reuse_preserves_nine_term_accumulation():
+    from mlxmolkit.cheese_align_mlx import _esp_sum
+
+    rng = np.random.default_rng(46)
+    qq = mx.array(rng.normal(size=(35, 11, 17)), dtype=mx.float32)
+    d2 = mx.array(rng.uniform(0, 400, size=qq.shape), dtype=mx.float32)
+    expected = mx.zeros((len(qq),), dtype=mx.float32)
+    for a, b in zip(_ESP_A, _ESP_B):
+        expected = expected + a * mx.sum(qq * mx.exp(b * d2), axis=(1, 2))
+    np.testing.assert_array_equal(np.asarray(_esp_sum(qq, d2)), np.asarray(expected))
+
+
+def test_self_overlap_reuse_distinguishes_all_inputs():
+    from mlxmolkit.cheese_align_mlx import _self_esp, _self_overlap, _self_terms
+
+    # Five rows differ by just one field, repeated in non-contiguous order.
+    rng = np.random.default_rng(87)
+    xyz = np.tile(rng.normal(size=(1, 7, 3)), (5, 1, 1))
+    exp = np.ones((5, 7))
+    amp = np.ones((5, 7))
+    q = np.tile(rng.normal(size=(1, 7)), (5, 1))
+    xyz[1, 0, 0] += 1
+    exp[2, 0] += 1
+    amp[3, 0] += 1
+    q[4, 0] += 1
+    ids = rng.integers(0, 5, size=4103)
+    x, e, a, c = [mx.array(v[ids], dtype=mx.float32) for v in (xyz, exp, amp, q)]
+    shape, esp = _self_terms(x, e, a, c)
+    np.testing.assert_array_equal(np.asarray(shape), np.asarray(_self_overlap(x, e, a)))
+    np.testing.assert_array_equal(np.asarray(esp), np.asarray(_self_esp(x, c)))

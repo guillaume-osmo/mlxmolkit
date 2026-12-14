@@ -272,3 +272,63 @@ list of molecular identities, and exits unsuccessfully on any discrepancy.
 ```sh
 PYTHONPATH=. python tools/benchmark_opencheese_parity.py FEN1.sdf GBA.sdf VDR.sdf PKM2.sdf
 ```
+
+## Profiling the fused_state default after #25
+
+The 32,000-pair workload contains 128,000 starting poses. Pairwise score
+evaluations dominate the iterative solver, but substantial work happens
+before and after it. On FEN1 the synchronized profile below includes explicit
+MLX evaluation barriers after setup, each trial evaluation, each update and
+final rescoring. These barriers inhibit CPU/GPU overlap. The numbers identify
+costly phases and are separate from the paired wall-clock benchmark.
+
+The implementation reuses self overlaps within a call when at least half
+the rows repeat, matching exact bytes of coordinates, exponents, amplitudes
+and charges. Gaussian shape factors are shared across starts. Six different
+ESP widths require six reductions, still accumulated in the original nine-term
+order. Shape-only refinement skips ESP exponentials in the gradient kernel
+and computes the reported ESP scores during final rescoring. At 32,768 or
+more live solver rows, a 40% drop now triggers compaction. On FEN1 shape,
+the batch first shrank at evaluation 15 instead of 20.
+
+### Paired wall time
+
+Measured on the same four validation sets and order hashes as above. Each
+backend ran once per target and objective on the same inputs in the same
+process, alternating order by target. Both sides used `fused_state`. The
+baseline loaded the unmodified alignment, Metal gradient and L-BFGS modules
+from #25 under separate module names. Input preparation was excluded.
+
+| Target | Shape #25 | Shape updated | Combined #25 | Combined updated |
+|---|---:|---:|---:|---:|
+| FEN1 | 4,788 | 6,837 | 4,796 | 6,709 |
+| GBA | 5,179 | 7,040 | 5,230 | 6,611 |
+| VDR | 5,060 | 6,420 | 4,869 | 6,709 |
+| PKM2 | 4,473 | 5,640 | 4,813 | 6,273 |
+
+Rates are pairs/s. The total time implied by these rounded rates fell from
+52.35 s to 39.37 s, about 33% higher throughput. Use the paired rates for
+this comparison because absolute rates vary across sessions. Workloads
+with few repeated structures may benefit less.
+
+All 12 result fields matched by shape, dtype and exact value across all
+eight comparisons. The 128,000 unique pairs converged in both modes with
+70 batched evaluations per call. This result is specific to the tested
+inputs, hardware and software.
+
+### FEN1 synchronized profile in seconds
+
+| Phase | Shape #25 | Shape updated | Combined #25 | Combined updated |
+|---|---:|---:|---:|---:|
+| Input setup and self overlaps | 1.44 | 0.52 | 1.43 | 0.50 |
+| Initial state | 0.12 | 0.13 | 0.12 | 0.11 |
+| Trial scoring and gradients, including checkpoint work | 2.89 | 2.42 | 2.58 | 2.52 |
+| Optimizer state and directions | 1.50 | 1.51 | 1.45 | 1.45 |
+| Restore solver order | 0.03 | 0.04 | 0.05 | 0.05 |
+| Final rescoring and pose selection | 1.59 | 0.78 | 1.70 | 0.72 |
+
+Trial scoring and gradients remain the largest phase. The next useful
+profile would separate overlap-kernel time from pose construction and the
+rotation derivative inside that phase. Preserve the reduction order when
+investigating changes to the L-BFGS direction, given the pose differences
+in the earlier eight-probe experiment.
