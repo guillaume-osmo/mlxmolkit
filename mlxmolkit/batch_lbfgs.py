@@ -263,7 +263,9 @@ def lbfgs_batch(
             if not live.size:
                 break
             # Amortize gathers and graph recompilation over a substantial shrink.
-            if B >= 1024 and live.size <= B // 3 and n_evals < max_evals:
+            # For large pose batches a 40% drop already amortizes the gather.
+            compact_at = B * 3 // 5 if B >= 32768 else B // 3
+            if B >= 1024 and live.size <= compact_at and n_evals < max_evals:
                 dead = mx.array(np.flatnonzero(stopped).astype(np.int32))
                 finished.append((ids[stopped], X[dead], E[dead], G[dead], status[dead], iters[dead]))
                 ids = ids[live]

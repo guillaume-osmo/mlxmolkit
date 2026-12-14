@@ -400,8 +400,10 @@ def _align_chunk(
     )
     rot_scale = mx.array(np.repeat(1.0 / rg, n_starts).astype(np.float32))[:, None]
 
-    self_shape = _self_overlap(centered_probe, p_exp, p_amp), _self_overlap(ref_xyz, r_exp, r_amp)
-    self_esp = _self_esp(centered_probe, p_q), _self_esp(ref_xyz, r_q)
+    p_shape, p_esp = _self_terms(centered_probe, p_exp, p_amp, p_q)
+    r_shape, r_esp = _self_terms(ref_xyz, r_exp, r_amp, r_q)
+    self_shape = p_shape, r_shape
+    self_esp = p_esp, r_esp
 
     # Flatten (pair, start) into the batch dimension: a start is an independent
     # minimisation, so it belongs beside the other pairs, not in a loop.
@@ -411,8 +413,6 @@ def _align_chunk(
     b_probe = tile(centered_probe)
     b_ref = tile(ref_xyz)
     b_ref_centroid = tile(ref_centroid)
-    b_p_exp, b_r_exp = tile(p_exp), tile(r_exp)
-    b_p_amp, b_r_amp = tile(p_amp), tile(r_amp)
     b_p_q, b_r_q = tile(p_q), tile(r_q)
     b_self_shape = tile(self_shape[0]), tile(self_shape[1])
     b_self_esp = tile(self_esp[0]), tile(self_esp[1])
@@ -423,12 +423,15 @@ def _align_chunk(
         aligned = mx.matmul(b_probe, rot) + (b_ref_centroid + params[:, 3:])[:, None, :]
         dist2 = _pairwise_dist2(aligned, b_ref)
 
-        exp_sum = mx.maximum(b_p_exp[:, :, None] + b_r_exp[:, None, :], _EPS)
-        mixed = b_p_exp[:, :, None] * b_r_exp[:, None, :] / exp_sum
+        # Atom parameters are independent of the start. Broadcast only after
+        # computing the Gaussian factors, then reduce in the original order.
+        exp_sum = mx.maximum(p_exp[:, :, None] + r_exp[:, None, :], _EPS)
+        mixed = p_exp[:, :, None] * r_exp[:, None, :] / exp_sum
         pref = (mx.array(np.pi, dtype=mx.float32) / exp_sum) ** 1.5
-        overlap = mx.sum(
-            b_p_amp[:, :, None] * b_r_amp[:, None, :] * pref * mx.exp(-mixed * dist2), axis=(1, 2)
-        )
+        weight = p_amp[:, :, None] * r_amp[:, None, :] * pref
+        d2 = dist2.reshape(n_pairs, n_starts, *dist2.shape[1:])
+        terms = weight[:, None] * mx.exp(-mixed[:, None] * d2)
+        overlap = mx.sum(terms.reshape(dist2.shape), axis=(1, 2))
         denom = mx.maximum(b_self_shape[0] + b_self_shape[1] - overlap, _EPS)
         shape = overlap / denom
         if clip:
@@ -438,12 +441,7 @@ def _align_chunk(
             esp = mx.zeros_like(shape)
         else:
             qq = b_p_q[:, :, None] * b_r_q[:, None, :]
-            cross = mx.zeros_like(shape)
-            # Accumulate the nine ESP-Sim terms one at a time: materialising
-            # them together would cost nine (B, A, A) tensors and the tape to
-            # match, for a sum that needs none of them kept.
-            for a_k, b_k in zip(_ESPSIM_A_FLAT, _ESPSIM_B_FLAT):
-                cross = cross + a_k * mx.sum(qq * mx.exp(b_k * dist2), axis=(1, 2))
+            cross = _esp_sum(qq, dist2)
             if metric == "carbo":
                 esp_denom = mx.sqrt(
                     mx.maximum(b_self_esp[0], _EPS) * mx.maximum(b_self_esp[1], _EPS)
@@ -501,7 +499,8 @@ def _align_chunk(
         rot = pose(params)
         trans = b_ref_centroid + params[:, 3:]
         so, eo, d_so_dt, d_so_dm, d_eo_dt, d_eo_dm = fused_overlap_pose_grad(
-            probe_packed, reference_packed, row_pair, rot, trans
+            probe_packed, reference_packed, row_pair, rot, trans,
+            with_esp=cfg.optimize == "combined" and esp_weight != 0.0,
         )
 
         # d/d(overlap) of each metric, written out rather than differentiated.
@@ -647,7 +646,43 @@ def _self_overlap(coords: mx.array, exponent: mx.array, amplitude: mx.array) -> 
 def _self_esp(coords: mx.array, charges: mx.array) -> mx.array:
     dist2 = _pairwise_dist2(coords, coords)
     qq = charges[:, :, None] * charges[:, None, :]
-    total = mx.zeros((coords.shape[0],), dtype=mx.float32)
+    return _esp_sum(qq, dist2)
+
+
+@mx.compile
+def _weighted_exp(qq, dist2, width):
+    return qq * mx.exp(width * dist2)
+
+
+def _esp_sum(qq, dist2):
+    # Six unique Gaussian widths. Preserve the original nine additions.
+    terms = {}
+    total = mx.zeros((qq.shape[0],), dtype=mx.float32)
     for a_k, b_k in zip(_ESPSIM_A_FLAT, _ESPSIM_B_FLAT):
-        total = total + a_k * mx.sum(qq * mx.exp(b_k * dist2), axis=(1, 2))
+        if b_k not in terms:
+            terms[b_k] = mx.sum(_weighted_exp(qq, dist2, mx.array(b_k, dtype=mx.float32)), axis=(1, 2))
+        total = total + a_k * terms[b_k]
     return total
+
+
+def _self_terms(coords, exponent, amplitude, charges):
+    # Repeated screening inputs share self overlaps. Use exact row bytes
+    # including all padding and charges, with no cross-call cache.
+    n = len(coords)
+    if n >= 4096:
+        fields = [np.ascontiguousarray(x).reshape(n, -1) for x in (coords, exponent, amplitude, charges)]
+        rows = np.concatenate([x.view(np.uint8) for x in fields], axis=1)
+        index = {}
+        first = []
+        inverse = np.empty(n, np.int32)
+        for i, row in enumerate(rows):
+            j = index.setdefault(row.tobytes(), len(index))
+            if j == len(first):
+                first.append(i)
+            inverse[i] = j
+        if len(first) <= n // 2:
+            ids, back = mx.array(first), mx.array(inverse)
+            xyz = coords[ids]
+            return (_self_overlap(xyz, exponent[ids], amplitude[ids])[back],
+                    _self_esp(xyz, charges[ids])[back])
+    return _self_overlap(coords, exponent, amplitude), _self_esp(coords, charges)

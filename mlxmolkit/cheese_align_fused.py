@@ -222,16 +222,18 @@ _OUTPUTS = ["out_so", "out_eo", "out_gts", "out_gms", "out_gte", "out_gme"]
 _kernel_cache: dict[str, Any] = {}
 
 
-def _kernel():
-    if "align" not in _kernel_cache:
-        _kernel_cache["align"] = mx.fast.metal_kernel(
-            name="cheese_align_value_grad",
+def _kernel(with_esp=True):
+    key = "align" if with_esp else "shape"
+    if key not in _kernel_cache:
+        _kernel_cache[key] = mx.fast.metal_kernel(
+            name="cheese_align_value_grad" if with_esp else "cheese_align_shape_grad",
             input_names=_INPUTS,
             output_names=_OUTPUTS,
-            source=_SOURCE.replace("ESP_VALUE_AND_DERIV", _esp_value_and_deriv()),
+            source=_SOURCE.replace("ESP_VALUE_AND_DERIV", _esp_value_and_deriv() if with_esp else
+                                   "const float esp_v=0.0f, esp_dv=0.0f;"),
             header=f"constant float PI15 = {np.pi ** 1.5:.10e}f;\n",
         )
-    return _kernel_cache["align"]
+    return _kernel_cache[key]
 
 
 def pack_align_inputs(
@@ -290,7 +292,7 @@ def pack_align_inputs(
     return packed, centroid
 
 
-def fused_overlap_pose_grad(probe_packed, reference_packed, row_pair: mx.array, M: mx.array, T: mx.array):
+def fused_overlap_pose_grad(probe_packed, reference_packed, row_pair: mx.array, M: mx.array, T: mx.array, *, with_esp=True):
     """Overlap values and pose gradients for a batch of poses, in one dispatch.
 
     Args:
@@ -302,6 +304,8 @@ def fused_overlap_pose_grad(probe_packed, reference_packed, row_pair: mx.array, 
             memory.
         M: ``(B, 3, 3)`` rotations, applied as ``x @ M``.
         T: ``(B, 3)`` translations, in the reference frame.
+        with_esp: skip the ESP exponentials for shape-only refinement when
+            false. Final reported scores are computed separately.
 
     Returns:
         ``(so, eo, dso_dT, dso_dM, deo_dT, deo_dM)`` with shapes
@@ -309,7 +313,7 @@ def fused_overlap_pose_grad(probe_packed, reference_packed, row_pair: mx.array, 
     """
 
     n_rows = int(row_pair.shape[0])
-    outputs = _kernel()(
+    outputs = _kernel(with_esp)(
         inputs=[
             row_pair,
             *probe_packed,
