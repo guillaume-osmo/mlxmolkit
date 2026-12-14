@@ -1,0 +1,138 @@
+# CHEESE speed audit — where mlxmolkit's time goes
+
+Measured on an M3 Max, 4,000 real drug-like conformers (LIT-PCBA ALDH1 SMILES, ETKDGv3 +
+MMFF94, mean 24.0 heavy atoms), Gasteiger charges. Synthetic or low-density molecules score
+about 2.2× cheaper than these, so every number here is on real input.
+
+The headline: **scoring was already fast; pose-optimising alignment was the bottleneck**, by
+three to four orders of magnitude, and it was also finding *worse* overlays than a proper
+quasi-Newton search. Both are now fixed. What remains is the optimiser's bookkeeping, not the
+chemistry.
+
+---
+
+## 1. Pose-fixed scoring — healthy
+
+100,000 molecule pairs:
+
+| Path | pairs/s |
+|---|---:|
+| `cheese_fused.cheese_similarity_matrix_metal`, shape only | **4,743,495** |
+| fused Metal, shape + ESP | **4,379,378** |
+| fused `cheese_max_similarity_metal` (screening reduction) | 3,797,498 |
+| reference MLX, shape only | 1,051,601 |
+| reference MLX, shape + ESP | 352,761 |
+
+The fused kernel is **12.4× the reference MLX path** on shape + ESP. For calibration, the
+fastest third-party GPU engine measured on the same hardware reaches roughly 6 M pairs/s, but
+on a *cheaper* objective — type-matched single Gaussians for colour, against our six-term
+ESP-Sim expansion of 1/r — so this is the right order of magnitude for a strictly harder
+problem.
+
+Nothing to do here.
+
+## 2. Alignment — where the time went
+
+`align_cheese_pair` refined each start by coordinate descent over a 12-point stencil (6
+rotations ±, 6 translations ±), every candidate a full O(A²) NumPy overlap, up to 80 steps over
+12 starts — some 11.5k evaluations per pair, single-threaded.
+
+| | pairs/s |
+|---|---:|
+| `align_cheese_pair`, default (256 starts, top-12 refine, 80 steps) | 1.4 |
+| `align_cheese_pair`, ROCS-like (4 starts, 1 refine, 20 steps) | 30.3 |
+
+And it was losing on *quality*, not just speed. Against a reference 10-start f64 BFGS on 60
+pairs, shape only:
+
+```
+reference BFGS   mean shape Tanimoto  0.6378
+align_cheese_pair                     0.6137
+pearson 0.9562   spearman 0.9465   reference higher on 51/60
+```
+
+Analytic gradients with a real quasi-Newton method beat a coarse rotation grid with a
+step-shrinking local search. A tuning pass was never going to close this.
+
+## 3. What replaced it
+
+**`cheese_align_mlx`** — exact gradients and the existing batched L-BFGS, with `(pair, start)`
+flattened into the batch dimension so every start of every pair is one independent
+minimisation beside the others.
+
+**`cheese_align_fused`** — the same value and gradient from one Metal kernel, because autodiff,
+while exact, materialises every intermediate. One value-and-gradient cost 48.6 ms for 8.5 M
+atom-pair terms on 16,000 poses of 23-atom molecules: **0.2 G terms/s**, some 570 times the
+cost of one pass over the pair tensor for work that needs about three. `dist2`, `exp_sum`,
+`mixed`, `pref`, the exponential, their products and every backward counterpart were each a
+tensor written to memory and read back.
+
+The kernel gives one thread one pose, walks both atom lists in registers and writes no atom
+pair anywhere, taking the derivative in the same loop as the value from exponentials each term
+already needed. It returns `dO/dM` and `dO/dT` rather than a torque, which leaves it with no
+opinion about how a rotation is parametrised — Rodrigues is differentiated by MLX on 3×3
+matrices, where no atom pair exists.
+
+4,000 pairs, four starts, overlays identical to 1e-5 between the two backends:
+
+| | autodiff | fused |
+|---|---:|---:|
+| shape | 1,080 pairs/s | **2,024** |
+| shape + ESP | 511 pairs/s | **1,787** |
+
+The electrostatic channel is nearly free now that its exponentials reuse the squared distance
+already in registers; autodiff paid nine more pair tensors for it.
+
+Against the original `align_cheese_pair`, that is **~1,400× on combined** and ~670× on shape,
+while matching or beating its overlay quality (`octahedral24` starts: +0.0008 mean shape
+Tanimoto, better on 56/60 pairs).
+
+## 4. The bottleneck has moved
+
+The kernel is no longer where the time goes. In isolation it runs **1.82 G atom-pair terms/s**
+while producing the value *and* both gradients — within 1.4× of what `cheese_fused` reaches for
+the value alone — which makes it about **18% of a solve** at 16,000 rows.
+
+The other 82% is `batch_lbfgs` per-iteration bookkeeping and host synchronisation. Its `update`
+is already `mx.compile`d, so this is line-search control flow and the per-iteration GPU→CPU
+sync, not unfused arithmetic. That cost barely depends on batch size, so throughput still
+climbs with the batch:
+
+| pairs per call | pairs/s |
+|---:|---:|
+| 4,000 | 2,049 |
+| 8,000 | 3,170 |
+| 16,000 | 4,177 |
+| 32,000 | 5,154 |
+
+Two consequences: **use large chunks**, and the next real gain is in the optimiser rather than
+the kernel. `batch_lbfgs` is shared with distance geometry, so reworking it is its own task with
+its own regression surface.
+
+A dead end worth recording: naming the 18 gradient accumulators as scalars instead of
+`float[9]` made no measurable difference — the Metal compiler was already promoting them out of
+thread-local memory.
+
+## 5. Found along the way
+
+`rdkit_proteins.gasteiger_charges` returned `None` for the whole of 5KIR because the 2 Co atoms
+of the cobalt-protoporphyrin made 264 atoms non-finite, discarding 17,903 perfectly usable
+charges. `CHARGE_SUBSTITUTIONS` covered Se→S but no transition metals. Fixed separately on
+`feat/epop-extended-charges` in `rdkit-proteins`: zeroing a metal's parameters is not the fix
+but the bug itself, since `ionX = a+b+c` is a denominator, so the atom's bonds have to be cut
+out of the equalisation instead.
+
+---
+
+## Reproduction
+
+The harness lives outside the repository, in a scratch directory, and is not committed:
+
+- `audit/gen_confs.py` — builds the real conformer library from LIT-PCBA ALDH1
+- `audit/bench_cheese.py` — the scoring and alignment benchmark reported above
+- `audit/check_align_mlx.py` — batched aligner correctness and speed against the NumPy path
+- `audit/lib4000.sdf` and the recorded hit tables
+
+Gradient correctness is pinned in `tests/test_cheese_align_fused.py`, which cross-checks the
+hand-derived kernel gradient against autodiff at random rotations and translations for both
+channels.
