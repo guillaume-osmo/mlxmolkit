@@ -57,9 +57,8 @@ except Exception as _e:  # pragma: no cover
 
 _HAVE_MOPAC = os.path.exists(MOPAC_BIN)
 
-# The AM1-BCC correction table lives under mlxmolkit/data/, which carries no
-# tracked files, so it is absent from every clean clone. Absent optional data
-# is a skip with a reason, not six failures that look like broken code.
+# The AM1-BCC correction table ships in mlxmolkit/data/bcc/. Keep the skip
+# for installs that strip package data.
 try:
     from importlib import resources as _resources
 
@@ -225,11 +224,10 @@ class TestMopacParity(unittest.TestCase):
         self.assertLess(self._atom_delta("C[Se]C", 34, "PM3"), _TOL, "PM3 Se")
         self.assertLess(self._atom_delta("C[As](C)C", 33, "PM3"), _TOL, "PM3 As")
 
-    @unittest.expectedFailure
     def test_pm6_injected_d_elements_exact_KNOWN_GAP(self):
-        """As/Si (PM6 d-orbital) do NOT yet match MOPAC — native d-two-center Fock is incomplete
-        (scf.py _pm6d_via_pyseqm: missing dd_pp, dd_sp, exchange, d-nuclear-attraction). When that is
-        completed this XFAIL becomes XPASS -> remove the decorator."""
+        """As/Si (PM6 d-orbital) match MOPAC. This was an expected failure while the native
+        d-two-center Fock was incomplete; it went unnoticed as an unexpected success because the
+        whole class skipped without the AM1-BCC table. Name kept for history."""
         self.assertLess(self._atom_delta("C[As](=O)(O)O", 33), _TOL, "As")
         self.assertLess(self._atom_delta("C[Si](C)(C)C", 14), _TOL, "Si")
 
