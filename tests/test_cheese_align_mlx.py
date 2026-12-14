@@ -102,6 +102,8 @@ def test_matches_or_beats_the_numpy_aligner(conformers, charges):
     probe, reference = _batches(conformers, charges, use_charges=False)
     result = align_cheese_batch(probe, reference, config=config, starts="octahedral24")
 
+    metal = align_cheese_batch(probe, reference, config=config, starts="octahedral24", backend="fused_metal")
+    np.testing.assert_allclose(metal.shape, result.shape, atol=2e-5)
     delta = result.shape - expected
     # The full start group is what makes this a fair comparison: the NumPy
     # aligner searches up to 256 starts, so restricting to four here would
@@ -204,3 +206,45 @@ def test_chunking_changes_nothing(conformers, charges):
     chunked = align_cheese_batch(probe, reference, config=config, chunk=3)
     assert np.allclose(whole.shape, chunked.shape, atol=1e-6)
     assert np.array_equal(whole.start_index, chunked.start_index)
+
+
+@pytest.mark.parametrize("metric", ["carbo", "tanimoto"])
+def test_metal_electrostatics_rescored_in_float64(conformers, charges, metric):
+    """Check the returned pose and the mapping to a weighted objective."""
+    cfg = cheese.CheeseAlignmentConfig(
+        optimize="combined", electrostatic_metric=metric, electrostatic_weight=2.0
+    )
+    p, r = _batches(conformers, charges, use_charges=True)
+    result = align_cheese_batch(p, r, config=cfg, backend="fused_metal", chunk=3)
+    baseline = align_cheese_batch(p, r, config=cfg, backend="fused")
+    np.testing.assert_allclose(result.objective, baseline.objective, atol=2e-5)
+    for i, mol in enumerate(conformers):
+        x = conformers[0].GetConformer().GetPositions() @ result.rotation[i] + result.translation[i]
+        y = mol.GetConformer().GetPositions()
+        qp, qr = charges[0], charges[i]
+        esp = cheese._electrostatic_similarity_np(
+            x, qp, y, qr,
+            cheese._espsim_charge_overlap_np(x, qp, x, qp),
+            cheese._espsim_charge_overlap_np(y, qr, y, qr),
+            metric=metric,
+        )
+        assert result.electrostatic[i] == pytest.approx(esp, abs=2e-4)
+        expected = (result.shape[i] + 2 * cheese._renormalize_electrostatic_np(esp, metric)) / 3
+        assert result.objective[i] == pytest.approx(expected, abs=2e-4)
+
+
+def test_metal_recovers_known_rigid_transform(conformers, charges):
+    """A high score alone cannot detect a transposed rotation or wrong origin."""
+    mol = conformers[0]
+    ref = Chem.Mol(mol)
+    rot = np.array([[0., -1., 0.], [0., 0., 1.], [-1., 0., 0.]])
+    xyz = mol.GetConformer().GetPositions()
+    target = xyz @ rot + [7.25, -3.5, 2.0]
+    for i, point in enumerate(target):
+        ref.GetConformer().SetAtomPosition(i, point)
+    p, r = _batches([mol, ref], charges[:2], use_charges=False)
+    result = align_cheese_batch(p, r, backend="fused_metal")
+    aligned = xyz @ result.rotation[1] + result.translation[1]
+    np.testing.assert_allclose(aligned, target, atol=2e-3)
+    assert np.linalg.det(result.rotation[1]) == pytest.approx(1., abs=1e-5)
+    assert result.shape[1] == pytest.approx(1., abs=1e-5)

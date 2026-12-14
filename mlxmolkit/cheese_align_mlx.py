@@ -84,7 +84,7 @@ __all__ = ["BatchAlignmentResult", "align_cheese_batch", "BACKENDS", "START_MODE
 START_MODES = ("inertial4", "octahedral24")
 
 #: Value-and-gradient backends; see ``backend`` on :func:`align_cheese_batch`.
-BACKENDS = ("fused", "autodiff")
+BACKENDS = ("fused", "autodiff", "fused_lbfgs", "fused_compact", "fused_metal")
 
 _EPS = 1.0e-12
 _ESPSIM_A_FLAT = tuple(float(v) for v in _ESPSIM_GAUSS_A_NP.reshape(-1))
@@ -243,6 +243,12 @@ def align_cheese_batch(
             ``autodiff`` differentiates the MLX expression instead. They agree
             to float32 and the autodiff path is what the kernel is checked
             against, so it stays available as the reference.
+            ``fused_lbfgs`` also fuses the
+            six-coordinate L-BFGS recursion on Metal. Float32 rounding can
+            change the selected start and pose for near-tied scores.
+            ``fused_compact`` removes finished poses at solver checkpoints.
+            ``fused_metal`` adds Metal line-search decisions and history
+            updates to ``fused_compact``. Interpolation stays in MLX.
         max_iters: accepted L-BFGS steps per start.
         grad_tol: stop a start when its largest gradient component falls below
             this, in units of score per angstrom.
@@ -470,7 +476,9 @@ def _align_chunk(
         values, grads = mx.vjp(energy, (params,), (mx.ones((params.shape[0],), params.dtype),))
         return values[0], grads[0]
 
-    def fun_fused(params: mx.array) -> tuple[mx.array, mx.array]:
+    def fun_fused(params: mx.array, *, rot_scale=rot_scale, b_base=b_base,
+                  b_ref_centroid=b_ref_centroid, b_self_shape=b_self_shape,
+                  b_self_esp=b_self_esp, row_pair=None) -> tuple[mx.array, mx.array]:
         """The same value and gradient, from the fused kernel.
 
         The kernel returns the overlaps and their derivatives with respect to
@@ -527,7 +535,8 @@ def _align_chunk(
         _, pose_grads = mx.vjp(pose, (params,), (cot_m,))
         return -objective, mx.concatenate([pose_grads[0][:, :3], grad_t], axis=1)
 
-    if backend == "fused":
+    direction_fn = None
+    if backend != "autodiff":
         probe_packed, probe_centroid_packed = pack_align_inputs(
             probe,
             centre=True,
@@ -544,12 +553,33 @@ def _align_chunk(
         if not np.allclose(probe_centroid_packed, p_centroid, atol=1e-4):
             raise AssertionError("fused packing disagrees with the batched centroid")
         row_pair = mx.array(np.repeat(np.arange(n_pairs), n_starts).astype(np.uint32))
-        step_fun = fun_fused
+        from functools import partial
+
+        def subset(ids):
+            fn = partial(fun_fused, rot_scale=rot_scale[ids], b_base=b_base[ids],
+                         b_ref_centroid=b_ref_centroid[ids], row_pair=row_pair[ids],
+                         b_self_shape=tuple(v[ids] for v in b_self_shape),
+                         b_self_esp=tuple(v[ids] for v in b_self_esp))
+            return mx.compile(fn) if cfg.optimize == "shape" or esp_weight == 0.0 else fn
+
+        step_fun = partial(fun_fused, row_pair=row_pair)
+        if backend != "fused":
+            from ._pose_direction import pose_direction
+
+            direction_fn = pose_direction
+            # Compiling the ESP graph slowed combined overlays on M3 Max.
+            if cfg.optimize == "shape" or esp_weight == 0.0:
+                step_fun = mx.compile(step_fun)
     else:
         step_fun = fun
 
     x0 = mx.zeros((n_pairs * n_starts, 6), dtype=mx.float32)
-    result = lbfgs_batch(step_fun, x0, max_iters=max_iters, grad_tol=grad_tol, max_step=max_step)
+    result = lbfgs_batch(
+        step_fun, x0, max_iters=max_iters, grad_tol=grad_tol,
+        max_step=max_step, _direction_fn=direction_fn,
+        _subset=subset if backend in ("fused_compact", "fused_metal") else None,
+        _pose_update=backend == "fused_metal",
+    )
 
     params = mx.array(result.x, dtype=mx.float32)
     objective, shape, esp, overlap = score(params, clip=True)

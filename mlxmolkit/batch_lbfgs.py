@@ -80,6 +80,9 @@ def lbfgs_batch(
     max_linesearch: int = 30,
     max_evals: Optional[int] = None,
     check_every: int = 5,
+    _direction_fn=None,
+    _subset=None,
+    _pose_update=False,
 ) -> BatchLBFGSResult:
     """Minimise B independent functions with one batched call per iteration.
 
@@ -113,6 +116,8 @@ def lbfgs_batch(
     """
     X = mx.array(x0, dtype=mx.float32)
     B, D = X.shape
+    if _pose_update and (D != 6 or grad_norm is not None):
+        raise ValueError("Metal pose updates require six coordinates, default norm and linear history")
     mask_b = None if mask is None else mx.array(mask) != 0
     max_evals = 4 * max_iters if max_evals is None else max_evals
     if grad_norm is None:
@@ -131,7 +136,7 @@ def lbfgs_batch(
             return mx.max(mx.sqrt(mx.sum(mx.reshape(d, (B, -1, atom_dim)) ** 2, -1)), axis=-1)
         return mx.sqrt(_rowdot(d, d))
 
-    def direction(G, S, Y, rho, n_hist):
+    def two_loop(G, S, Y, rho, n_hist):
         """Two-loop recursion, each row using only its own n_hist pairs."""
         q = G
         alphas = []
@@ -145,7 +150,10 @@ def lbfgs_batch(
         for j in reversed(range(m)):
             b = rho[:, j] * _rowdot(Y[:, j], r)
             r = r + mx.where((j < n_hist)[:, None], S[:, j] * (alphas[j] - b)[:, None], 0.0)
-        d = -r
+        return -r
+
+    def direction(G, S, Y, rho, n_hist):
+        d = (_direction_fn or two_loop)(G, S, Y, rho, n_hist)
         gd = _rowdot(G, d)
         # Not a descent direction (or not finite): drop the history.
         bad = ~(gd < 0)
@@ -209,6 +217,10 @@ def lbfgs_batch(
         alpha = mx.where(done, 0.0, mx.where(need_dir, alpha_new, mx.where(reject, alpha_bt, alpha)))
         return X, E, G, S, Y, rho, n_hist, d, gd, alpha, ls, done, status, iters
 
+    if _pose_update:
+        from ._pose_update import make_update
+        update = make_update(direction, max_iters, grad_tol, c1, wolfe_delta, f_rel_noise,
+                             f_abs_noise, curvature_eps, max_linesearch)
     update = mx.compile(update)
 
     # ---- initial state -------------------------------------------------
@@ -227,6 +239,9 @@ def lbfgs_batch(
     alpha = mx.where(done, 0.0, alpha)
     mx.eval(X, E, G, d, gd, alpha, done, status)
 
+    finished = []
+    if _subset:
+        ids = np.arange(B, dtype=np.int32)
     n_evals = 1
     while n_evals < max_evals:
         x_t = X + alpha[:, None] * d
@@ -238,8 +253,36 @@ def lbfgs_batch(
         # Queue this iteration without waiting for it, so the CPU builds the
         # next one while the GPU runs; block only to check for completion.
         mx.async_eval(X, E, G, S, Y, rho, n_hist, d, gd, alpha, ls, done, status, iters)
-        if n_evals % check_every == 0 and bool(mx.all(done)):
-            break
+        if n_evals % check_every == 0:
+            if not _subset:
+                if bool(mx.all(done)):
+                    break
+                continue
+            stopped = np.asarray(done)
+            live = np.flatnonzero(~stopped).astype(np.int32)
+            if not live.size:
+                break
+            # Amortize gathers and graph recompilation over a substantial shrink.
+            if B >= 1024 and live.size <= B // 3 and n_evals < max_evals:
+                dead = mx.array(np.flatnonzero(stopped).astype(np.int32))
+                finished.append((ids[stopped], X[dead], E[dead], G[dead], status[dead], iters[dead]))
+                ids = ids[live]
+                B = len(ids)
+                idx = mx.array(live)
+                state = (X, E, G, S, Y, rho, n_hist, d, gd, alpha, ls, done, status, iters)
+                (X, E, G, S, Y, rho, n_hist, d, gd, alpha, ls, done, status, iters) = (
+                    v[idx] for v in state
+                )
+                fun = _subset(mx.array(ids))
+                if mask_b is not None:
+                    mask_b = mask_b[idx]
+
+    if finished:
+        finished.append((ids, X, E, G, status, iters))
+        order = mx.array(np.argsort(np.concatenate([part[0] for part in finished])).astype(np.int32))
+        X, E, G, status, iters = (
+            mx.concatenate(column, axis=0)[order] for column in list(zip(*finished))[1:]
+        )
 
     gn = grad_norm(G)
     mx.eval(gn)
