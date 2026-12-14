@@ -42,15 +42,14 @@ def load_original_am1_bcc_parameters(path: str | Path | None = None) -> list[BCC
     if path is None:
         path = resources.files("mlxmolkit").joinpath("data/bcc/original-am1-bcc.json")
 
-    # mlxmolkit/data/ carries no tracked files, so this table is absent from
-    # every clean clone and the bare open() failed with a path the caller
-    # never chose. Say what is missing and what it is.
+    # The table ships in mlxmolkit/data/bcc/ (byte-identical to OpenFF
+    # Recharge's openff/recharge/data/bcc/original-am1-bcc.json, MIT; see
+    # LICENSE there). Keep a clear error for an explicit path that is wrong.
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"AM1-BCC parameter table not found at {path}. This is the "
-            "original AM1-BCC correction table as ported by OpenFF Recharge; "
-            "it is not currently tracked in this repository. Pass an explicit "
-            "`path=` to a copy of original-am1-bcc.json to use AM1-BCC."
+            "original AM1-BCC correction table as ported by OpenFF Recharge, "
+            "shipped as mlxmolkit/data/bcc/original-am1-bcc.json."
         )
 
     with open(path) as file:
