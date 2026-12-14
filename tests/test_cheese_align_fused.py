@@ -308,3 +308,59 @@ def test_self_overlap_reuse_distinguishes_all_inputs():
     shape, esp = _self_terms(x, e, a, c)
     np.testing.assert_array_equal(np.asarray(shape), np.asarray(_self_overlap(x, e, a)))
     np.testing.assert_array_equal(np.asarray(esp), np.asarray(_self_esp(x, c)))
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_pose_product_and_both_gradients_match_matmul(transpose):
+    from mlxmolkit._pose_product import product
+
+    rng = np.random.default_rng(76)
+    x, y, cot = [mx.array(rng.normal(size=(4097, 3, 3)), dtype=mx.float32)
+                 for _ in range(3)]
+    if transpose:
+        x, y = mx.swapaxes(x, 1, 2), mx.swapaxes(y, 1, 2)
+    expected, derivatives = mx.vjp(mx.matmul, (x, y), (cot,))
+    actual, gradients = mx.vjp(product, (x, y), (cot,))
+    for a, b in zip((*actual, *gradients), (*expected, *derivatives)):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_pose_rotation_vjp_matches_at_zero_and_taylor_boundary():
+    from mlxmolkit._pose_product import product
+    from mlxmolkit.cheese_align_mlx import _rotation_from_rotvec
+
+    rng = np.random.default_rng(31)
+    params = rng.normal(size=(4097, 6)).astype(np.float32)
+    params[:4, :3] = [[0, 0, 0], [1e-6, 0, 0], [9.99e-5, 0, 0], [1.001e-4, 0, 0]]
+    params = mx.array(params)
+    base, cot = [mx.array(rng.normal(size=(len(params), 3, 3)), dtype=mx.float32)
+                 for _ in range(2)]
+
+    def evaluate(multiply):
+        def pose(x):
+            return multiply(_rotation_from_rotvec(x[:, :3], multiply), base)
+        values, grads = mx.vjp(pose, (params,), (cot,))
+        return np.asarray(values[0]), np.asarray(grads[0])
+
+    for a, b in zip(evaluate(product), evaluate(mx.matmul)):
+        assert np.isfinite(a).all()
+        np.testing.assert_array_equal(a, b)
+
+
+def test_large_pose_batch_matches_reference_through_compaction(setup):
+    mols, charges, _, _ = setup
+    i = np.arange(1031) % len(mols)
+    j = i.copy()
+    j[::8] = (j[::8] + 1) % len(mols)
+
+    def batch(ids):
+        return cheese.cheese_batch_from_rdkit_mols(
+            [mols[k] for k in ids], [charges[k] for k in ids]
+        )
+
+    probe, ref = batch(i), batch(j)
+    config = cheese.CheeseAlignmentConfig(optimize="combined", electrostatic_weight=1.)
+    expected = align_cheese_batch(probe, ref, config=config, backend="fused")
+    actual = align_cheese_batch(probe, ref, config=config, backend="fused_state")
+    for field, value in vars(expected).items():
+        np.testing.assert_array_equal(getattr(actual, field), value, err_msg=field)

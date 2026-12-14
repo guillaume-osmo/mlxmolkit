@@ -4,12 +4,17 @@ import mlx.core as mx
 
 
 @lru_cache(None)
-def _kernel():
+def _kernel(ordered):
+    # MLX on M3 Max rounds each float32 product before adding the six
+    # coordinates left to right. Preserve that order in both loops and
+    # prevent multiply-add contraction in the vector updates as well.
+    policy = "#pragma clang fp contract(off) reassociate(off)" if ordered else ""
     return mx.fast.metal_kernel(
-        name="pose_inverse_hessian",
+        name="pose_ordered_hessian" if ordered else "pose_inverse_hessian",
         input_names=["g", "s", "y", "rho", "count"],
         output_names=["out"],
         source=r"""
+        FP_POLICY
         uint i = thread_position_in_grid.x;
         int n = count[i];
         float q[6], a[M];
@@ -39,14 +44,14 @@ def _kernel():
             for (int k=0; k<6; ++k) q[k] += s[h*6+k]*scale;
         }
         for (int k=0; k<6; ++k) out[i*6+k] = -q[k];
-        """,
+        """.replace("FP_POLICY", policy),
     )
 
 
-def pose_direction(g, s, y, rho, count):
+def pose_direction(g, s, y, rho, count, *, ordered=False):
     rows, m, dim = s.shape
     assert dim == 6
-    return _kernel()(
+    return _kernel(ordered)(
         inputs=[g, s, y, rho, count], template=[("M", m)],
         output_shapes=[g.shape], output_dtypes=[mx.float32],
         grid=(rows, 1, 1), threadgroup=(min(rows, 256), 1, 1),

@@ -162,7 +162,7 @@ def _principal_frames(coords: np.ndarray, weights: np.ndarray) -> tuple[np.ndarr
     return centroid, axes
 
 
-def _rotation_from_rotvec(w: mx.array) -> mx.array:
+def _rotation_from_rotvec(w: mx.array, product=mx.matmul) -> mx.array:
     """Rodrigues' formula, for coordinates held as row vectors.
 
     ``w`` is ``(B, 3)``; the result is ``(B, 3, 3)`` such that
@@ -198,7 +198,7 @@ def _rotation_from_rotvec(w: mx.array) -> mx.array:
         axis=-2,
     )
     eye = mx.broadcast_to(mx.eye(3, dtype=w.dtype), k.shape)
-    return eye + a[:, :, None] * k + b[:, :, None] * mx.matmul(k, k)
+    return eye + a[:, :, None] * k + b[:, :, None] * product(k, k)
 
 
 def _pairwise_dist2(a: mx.array, b: mx.array) -> mx.array:
@@ -493,8 +493,13 @@ def _align_chunk(
         registers, inside the kernel.
         """
 
+        # Compaction can shrink a solve below the crossover for custom dispatch.
+        product = mx.matmul
+        if backend == "fused_state" and len(params) >= 4096 and rot_scale.dtype == mx.float32:
+            from ._pose_product import product
+
         def pose(x: mx.array) -> mx.array:
-            return mx.matmul(_rotation_from_rotvec(x[:, :3] * rot_scale), b_base)
+            return product(_rotation_from_rotvec(x[:, :3] * rot_scale, product), b_base)
 
         rot = pose(params)
         trans = b_ref_centroid + params[:, 3:]
@@ -572,10 +577,10 @@ def _align_chunk(
             return mx.compile(fn) if compile_pose else fn
 
         step_fun = partial(fun_fused, row_pair=row_pair)
-        if use_pose_kernels:
+        if use_pose_kernels or backend == "fused_state":
             from ._pose_direction import pose_direction
 
-            direction_fn = pose_direction
+            direction_fn = partial(pose_direction, ordered=backend == "fused_state")
             # Compiling the ESP graph slowed combined overlays on M3 Max.
             if compile_pose:
                 step_fun = mx.compile(step_fun)
