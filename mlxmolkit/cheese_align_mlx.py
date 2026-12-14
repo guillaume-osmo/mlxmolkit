@@ -1,4 +1,8 @@
-"""Batched CHEESE overlay on the GPU: analytic gradients and one L-BFGS per pair.
+"""Batched openCHEESE-like overlays with one L-BFGS solve per pair and start.
+
+This independent implementation draws on the CHEESE papers for shape and
+electrostatic similarity. Principal-axis initialization also draws on
+ROCS and Roshambo. No exact match to CHEESE scores or poses is implied.
 
 :func:`mlxmolkit.cheese.align_cheese_pair` refines a pose by coordinate
 descent on a 12-point stencil -- six rotations and six translations around the
@@ -69,8 +73,8 @@ from mlxmolkit.cheese import (
 
 __all__ = ["BatchAlignmentResult", "align_cheese_batch", "BACKENDS", "START_MODES"]
 
-#: Start policies. ``inertial4`` is the ROCS default -- the identity and the
-#: three 180-degree flips about the principal axes -- and is the right default.
+#: Start policies. ``inertial4`` uses the identity and the
+#: three 180-degree flips about the principal axes.
 #: ``octahedral24`` is the full proper signed permutation group, which also
 #: covers pairs whose principal axes come out ordered differently because their
 #: moments are nearly degenerate.
@@ -84,7 +88,7 @@ __all__ = ["BatchAlignmentResult", "align_cheese_batch", "BACKENDS", "START_MODE
 START_MODES = ("inertial4", "octahedral24")
 
 #: Value-and-gradient backends; see ``backend`` on :func:`align_cheese_batch`.
-BACKENDS = ("fused", "autodiff", "fused_lbfgs", "fused_compact", "fused_metal")
+BACKENDS = ("fused", "autodiff", "fused_lbfgs", "fused_compact", "fused_metal", "fused_state")
 
 _EPS = 1.0e-12
 _ESPSIM_A_FLAT = tuple(float(v) for v in _ESPSIM_GAUSS_A_NP.reshape(-1))
@@ -215,7 +219,7 @@ def align_cheese_batch(
     *,
     config: CheeseAlignmentConfig | None = None,
     starts: str = "inertial4",
-    backend: str = "fused",
+    backend: str = "fused_state",
     max_iters: int = 60,
     grad_tol: float = 1.0e-4,
     max_step: float | None = 1.0,
@@ -238,7 +242,9 @@ def align_cheese_batch(
         starts: a key of :data:`START_MODES`. Every start is refined -- there
             is no coarse-score-then-keep-the-best-k stage, because on a GPU the
             extra starts ride along in the batch for free until it is full.
-        backend: ``fused`` (default) computes the value and the pose gradient
+        backend: ``fused_state`` (default) compacts active poses and uses Metal
+            state updates with the original L-BFGS direction and pose arithmetic.
+            ``fused`` computes the value and the pose gradient
             in one Metal kernel, with every atom pair kept in registers;
             ``autodiff`` differentiates the MLX expression instead. They agree
             to float32 and the autodiff path is what the kernel is checked
@@ -555,20 +561,24 @@ def _align_chunk(
         row_pair = mx.array(np.repeat(np.arange(n_pairs), n_starts).astype(np.uint32))
         from functools import partial
 
+        # Preserve the reference arithmetic for the state-only backend.
+        use_pose_kernels = backend in ("fused_lbfgs", "fused_compact", "fused_metal")
+        compile_pose = use_pose_kernels and (cfg.optimize == "shape" or esp_weight == 0.0)
+
         def subset(ids):
             fn = partial(fun_fused, rot_scale=rot_scale[ids], b_base=b_base[ids],
                          b_ref_centroid=b_ref_centroid[ids], row_pair=row_pair[ids],
                          b_self_shape=tuple(v[ids] for v in b_self_shape),
                          b_self_esp=tuple(v[ids] for v in b_self_esp))
-            return mx.compile(fn) if cfg.optimize == "shape" or esp_weight == 0.0 else fn
+            return mx.compile(fn) if compile_pose else fn
 
         step_fun = partial(fun_fused, row_pair=row_pair)
-        if backend != "fused":
+        if use_pose_kernels:
             from ._pose_direction import pose_direction
 
             direction_fn = pose_direction
             # Compiling the ESP graph slowed combined overlays on M3 Max.
-            if cfg.optimize == "shape" or esp_weight == 0.0:
+            if compile_pose:
                 step_fun = mx.compile(step_fun)
     else:
         step_fun = fun
@@ -577,8 +587,8 @@ def _align_chunk(
     result = lbfgs_batch(
         step_fun, x0, max_iters=max_iters, grad_tol=grad_tol,
         max_step=max_step, _direction_fn=direction_fn,
-        _subset=subset if backend in ("fused_compact", "fused_metal") else None,
-        _pose_update=backend == "fused_metal",
+        _subset=subset if backend in ("fused_compact", "fused_metal", "fused_state") else None,
+        _pose_update=backend in ("fused_metal", "fused_state"),
     )
 
     params = mx.array(result.x, dtype=mx.float32)

@@ -1,9 +1,8 @@
-"""CHEESE-style 3D shape and electrostatic similarity descriptors.
+"""openCHEESE-like 3D shape and electrostatic similarity descriptors.
 
-The exact CHEESE workflow is a conformer/alignment problem. This module
-implements the fast, differentiable scoring core once conformers are in a
-common frame: Gaussian molecular shape overlap, charge-weighted electrostatic
-field overlap, and active-template aggregation.
+This independent implementation draws on the CHEESE papers. Its scoring
+functions operate on conformers in a common frame and include Gaussian
+molecular shape overlap, charge-weighted electrostatic field overlap, and active-template aggregation.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ from mlxmolkit.esp_resp import VDW_RADII
 
 @dataclass(frozen=True)
 class CheeseBatch:
-    """Padded molecular batch used by CHEESE-style descriptors."""
+    """Padded molecular batch used by openCHEESE-like descriptors."""
 
     atomic_numbers: Any
     coords: Any
@@ -39,7 +38,7 @@ class CheeseSimilarityResult:
 
 @dataclass(frozen=True)
 class CheeseAlignmentConfig:
-    """Options for ROCS/Roshambo-style rigid shape overlay."""
+    """Options for openCHEESE-like rigid shape and electrostatic overlay."""
 
     start_mode: str = "roshambo"
     max_initial_starts: int | None = 256
@@ -71,7 +70,7 @@ class CheeseAlignmentConfig:
 
 @dataclass(frozen=True)
 class CheeseAlignmentResult:
-    """Best rigid overlay and CHEESE scores for one probe/reference pair."""
+    """Best rigid overlay and openCHEESE-like scores for one probe/reference pair."""
 
     shape: float
     electrostatic: float
@@ -161,7 +160,7 @@ def cheese_batch_from_rdkit_mols(
     ids: Sequence[str] | None = None,
     pad_to: int | None = None,
 ) -> CheeseBatch:
-    """Build a CHEESE batch from conformer-bearing RDKit molecules."""
+    """Build an openCHEESE-like batch from conformer-bearing RDKit molecules."""
 
     if conf_ids is None:
         conf_ids = [-1] * len(mols)
@@ -300,7 +299,7 @@ def shape_carbo_matrix_mlx(
     default_radius: float = 1.80,
     eps: float = 1.0e-8,
 ) -> mx.array:
-    """Return CHEESE/paper-style shape Carbo similarities in ``[0, 1]``.
+    """Return normalized shape Carbo similarities in ``[0, 1]``.
 
     The CHEESE preprint defines shapesim analogously to the electrostatic
     Carbo index: cross-overlap normalized by the geometric mean of self
@@ -608,7 +607,7 @@ def cheese_similarity_matrix_mlx(
     vdw_scale: float = 1.0,
     default_radius: float = 1.80,
 ) -> CheeseSimilarityResult:
-    """Return pairwise CHEESE-style shape, ESP, and combined similarities."""
+    """Return pairwise openCHEESE-like shape, ESP, and combined similarities."""
 
     reference = probe if reference is None else reference
     shape_metric = shape_metric.lower()
@@ -715,7 +714,7 @@ def cheese_similarity_pairs_mlx(
     default_radius: float = 1.80,
     eps: float = 1.0e-8,
 ) -> CheeseSimilarityResult:
-    """Return CHEESE shape, ESP, and combined similarities for paired batches.
+    """Return openCHEESE-like shape, ESP, and combined similarities for paired batches.
 
     Unlike :func:`cheese_similarity_matrix_mlx`, this computes only pair
     ``i`` vs pair ``i``. It is the right primitive for conformer-pair scoring
@@ -944,7 +943,7 @@ def electrostatic_similarity_to_template_grids_mlx(
 
     ``template_grid_coords`` is ``(T, G, 3)`` or ``(G, 3)`` and
     ``template_esp_values`` is ``(T, G)`` or ``(G,)``. The result is a
-    ``(n_probe, n_templates)`` matrix. This is the stricter CHEESE path when
+    ``(n_probe, n_templates)`` matrix. Use this grid-based path when
     candidate conformers have already been aligned to each active/template.
     """
 
@@ -1033,9 +1032,9 @@ def align_cheese_pair(
 ) -> CheeseAlignmentResult:
     """Overlay one probe conformer onto one reference conformer.
 
-    This is an open ROCS/Roshambo-style search: principal-axis starts, proper
+    The search uses ROCS/Roshambo-style principal-axis starts, proper
     signed/permuted axis rotations, optional wiggles/random rotations, and
-    local rigid-body refinement against Gaussian shape overlap.
+    local rigid-body refinement with Gaussian shape and optional ESP scoring.
     """
 
     cfg = config or CheeseAlignmentConfig()

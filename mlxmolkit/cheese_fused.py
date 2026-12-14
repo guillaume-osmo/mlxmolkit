@@ -1,4 +1,4 @@
-"""Fused Metal kernels for CHEESE shape + electrostatic similarity.
+"""Fused Metal kernels for openCHEESE-like shape + electrostatic similarity.
 
 The reference path in :mod:`mlxmolkit.cheese` builds every atom-pair term as a
 tensor of shape ``(n_probe, n_ref, atoms, atoms[, 9])`` before summing it. That

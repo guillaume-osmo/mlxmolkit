@@ -1,4 +1,4 @@
-"""Fused Metal kernel: CHEESE overlap and its pose gradient in one pass.
+"""Fused Metal kernel for openCHEESE-like overlap and its pose gradient in one pass.
 
 :mod:`mlxmolkit.cheese_align_mlx` gets its gradient from autodiff, which is
 exact and was how this kernel was checked, but it pays for every intermediate.
