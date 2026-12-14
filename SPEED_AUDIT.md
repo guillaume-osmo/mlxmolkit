@@ -332,3 +332,56 @@ profile would separate overlap-kernel time from pose construction and the
 rotation derivative inside that phase. Preserve the reduction order when
 investigating changes to the L-BFGS direction, given the pose differences
 in the earlier eight-probe experiment.
+
+## Separating rotation and overlap costs after #26
+
+On the M3 Max the rotation derivative was the most expensive part of a
+trial. The profile below uses FEN1 with 32,000 pairs and four starts. It
+sums elapsed seconds across 70 evaluations, including the smaller batches
+after compaction. Separate MLX evaluation barriers surround construction
+of the rotation and translation, the packed overlap kernel, metric weights
+and the rotation vector-Jacobian product (VJP). The VJP includes the pose
+work MLX repeats during differentiation. Timings include dispatch and
+synchronization overhead, so they cannot be summed to predict throughput.
+
+| Phase | Shape #26 | Shape updated | Combined #26 | Combined updated |
+|---|---:|---:|---:|---:|
+| Pose construction | 0.82 | 0.42 | 0.89 | 0.42 |
+| Overlap and atom gradients | 0.55 | 0.43 | 0.66 | 0.58 |
+| Score weights and cotangents | 0.46 | 0.46 | 0.52 | 0.49 |
+| Rotation VJP | 1.95 | 0.91 | 1.88 | 0.95 |
+| Optimizer update | 1.63 | 1.30 | 1.63 | 1.42 |
+
+Only the pose matrix products changed. Variation in the other phases,
+including overlap and optimizer updates, should not be attributed to a
+kernel change there. The largest single measured phase is now the optimizer
+update, including the reference L-BFGS direction.
+
+For at least 4,096 live poses, `fused_state` uses a Metal 3×3 matrix product
+for the skew-matrix square and composition with the start frame. Its VJP
+uses the same product for both transpose products. Explicit nested FMA
+operations preserve the order observed for MLX 0.31.2 float32 matmul on
+this machine. In a separate random 128,000-pose VJP microbenchmark the
+average time over 25 calls dropped from 51.85 to 11.79 ms. At 1,000 rows
+the custom dispatch was slower, so small batches retain MLX matmul.
+
+### End-to-end paired checks
+
+We used the four SDFs and exact identity-order hashes from the previous
+experiment. The baseline loaded #26 under separate module names. Both
+versions ran `fused_state` on the same prepared inputs without profiling
+barriers, one call per mode and target, alternating order by target.
+
+| Target | Shape #26 | Shape updated | Combined #26 | Combined updated |
+|---|---:|---:|---:|---:|
+| FEN1 | 6,276 | 8,127 | 6,275 | 8,568 |
+| GBA | 7,281 | 9,299 | 6,841 | 8,991 |
+| VDR | 7,147 | 9,263 | 7,031 | 8,959 |
+| PKM2 | 7,138 | 9,233 | 6,536 | 8,469 |
+
+Rates are pairs/s. Aggregate throughput rose by 30.2% (29.1% shape,
+31.3% combined), based on the summed times implied by the rounded rates.
+All 12 fields matched by shape, dtype and exact numerical value for all
+128,000 unique pairs under each objective. All pairs converged and each
+call took 70 evaluations. The observations apply to these workloads and
+this MLX/device combination. Timings can vary between sessions.
