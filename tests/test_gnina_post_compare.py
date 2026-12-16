@@ -32,6 +32,9 @@ def test_frozen_temporal_panel():
         "unseen_development": 26,
         "unseen_development_family": 6,
         "without_largest_group": 93,
+        "msa_eligible": 106,
+        "msa_exact_core": 73,
+        "msa_exact_construct": 23,
     }
 
 

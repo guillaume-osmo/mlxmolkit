@@ -62,6 +62,14 @@ server alignments or protein templates. Each generates five poses on a single
 RTX 5070 Ti. Equal sample counts do not imply equal compute. Query-only
 performance may differ substantially from runs with MSAs and templates.
 
+In an initial run we incorrectly disabled the query MSA features as well
+as the remote MSA server. Tensor checks on an excluded control revealed an
+all-gap row and a zero profile across all 120 residues in both OpenFold3
+versions. We excluded those predictions from the main evaluation. Enabling
+the local query row with the server off restored all 120 residues, and
+every MSA feature matched an explicit one-sequence file. This correction
+uses the original panel, sequence, ligand, weights and sampling budget.
+
 - [OpenBind‑0](https://openfold-3.readthedocs.io/en/latest/parameters_reference.html)
   uses the 174k checkpoint with a June 2025 training cutoff. It runs in
   OpenFold3 without steering or optional rollout acceleration.
@@ -76,6 +84,26 @@ performance may differ substantially from runs with MSAs and templates.
   standalone comparison is noncommercial research under the
   [Apple model terms](https://github.com/apple-aiml-research/ml-simplefold/blob/main/LICENSE_MODEL).
   No Apple weights or generated structures are distributed.
+
+### Supplementary human alignment control
+
+After diagnosing the input issue, we added a separate comparison with
+precomputed alignments. We keep the same sequences, ligands and sampling
+budget. The control covers 106 of the 126 systems, spanning 68 human
+proteins and 37 linked groups. We report query-only results again on this
+same subset when estimating the effect of adding alignments.
+
+We projected existing columns from [LiteFold Inc.'s human proteome MSAs](https://huggingface.co/datasets/LiteFold/human-proteome-wide-msa/tree/632cfc87f567e429570897c3addd80665a697f3e)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) onto the
+deposited query. Eligibility required a unique ungapped mapping with
+at least 97% identity and 90% coverage. The first row always matches the
+deposited sequence exactly. Uncovered ends have no homolog support.
+We excluded five mouse cases, one missing accession, four internal indels,
+six low-coverage and four low-identity mappings. Of the 106 admitted cases,
+23 have an exact full match, 50 an exact core and 33 some substitutions
+in the reference alignment query. The files contain 503–512 rows.
+The models subsample differently, so identical files need not imply equal
+effective alignment depth. Neither condition uses structural templates.
 
 ### Scoring and uncertainty
 

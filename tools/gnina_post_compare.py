@@ -76,6 +76,9 @@ def metadata(manifest):
         "selection_match",
         "development_match",
         "development_family_match",
+        "msa_eligible",
+        "msa_exact_core",
+        "msa_exact_construct",
     ):
         if any(field in r for r in manifest) and not all(
             type(r.get(field)) is bool for r in manifest
@@ -278,6 +281,9 @@ def compare(manifest, labels, scores, generator=None, *, include_preview2=False)
         flag = field + "_match"
         if flag in manifest[0]:
             subsets["unseen_" + field] = {p for p, r in records.items() if not r[flag]}
+    for flag in ("msa_eligible", "msa_exact_core", "msa_exact_construct"):
+        if flag in manifest[0]:
+            subsets[flag] = {p for p, row in records.items() if row[flag]}
     # Check the influence of a single large family without consulting outcomes.
     names, counts = np.unique(list(clusters.values()), return_counts=True)
     if len(names) > 1 and np.sum(counts == counts.max()) == 1:
