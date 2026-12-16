@@ -72,6 +72,36 @@ def test_verify_only(run, monkeypatch):
     assert not (root / "pilot_test.json").exists()
 
 
+def test_sampling_digest(run):
+    pilot, root = run
+    (root / "sampling.npz").write_bytes(b"sample")
+    record(root)
+    verify_export(pilot, root)
+    (root / "sampling.npz").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="sampling"):
+        verify_export(pilot, root)
+
+
+def test_complete_data_comparison(run):
+    pilot, root = run
+    (root / "sampling.npz").write_bytes(b"sample")
+    record(root)
+    path = root / "selection.json"
+    report = json.loads(path.read_text())
+    report.update(training={}, epochs=1)
+    for trial, name in zip(
+        report["trials"], ("full", "docked", "balanced"), strict=True
+    ):
+        trial.update(recipe=name, epoch=1)
+    report["selected"] = report["trials"][1]
+    path.write_text(json.dumps(report))
+    verify_export(pilot, root)
+    report["trials"].pop()
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="Incomplete"):
+        verify_export(pilot, root)
+
+
 def test_selection_and_digests(run):
     pilot, root = run
     record(root, 0)

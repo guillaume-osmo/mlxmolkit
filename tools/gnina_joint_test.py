@@ -33,7 +33,19 @@ def verify_export(pilot, root):
     if best != report["selected"]:
         raise ValueError("Checkpoint selection mismatch")
     hashes = report["sha256"]
-    for stem in ("train", "valid", "fast", "conv", "rank_head", "joint_head", "tuned"):
+    if "training" in report:
+        expected = {
+            (name, epoch)
+            for name in ("full", "docked", "balanced")
+            for epoch in range(1, report["epochs"] + 1)
+        }
+        actual = {(t["recipe"], t["epoch"]) for t in trials}
+        if len(trials) != len(expected) or actual != expected:
+            raise ValueError("Incomplete data comparison")
+    stems = ["train", "valid", "fast", "conv", "rank_head", "joint_head", "tuned"]
+    if "training" in report or "sampling.npz" in hashes:
+        stems.append("sampling")
+    for stem in stems:
         name = f"{stem}.npz"
         if _sha256(root / name) != hashes.get(name):
             raise ValueError(f"Incorrect digest for {name}")

@@ -50,12 +50,15 @@ def moments(x, model, pool):
     parts = []
     for batch in x.split(256):
         maps = F.conv3d(
-            batch, model["unit5_conv.weight"], model["unit5_conv.bias"], padding=1
+            batch.to(pool.device),
+            model["unit5_conv.weight"],
+            model["unit5_conv.bias"],
+            padding=1,
         )
         maps = F.relu(maps).flatten(2)
-        parts.append(pool @ maps.transpose(1, 2))
+        parts.append((pool @ maps.transpose(1, 2)).to(x.device))
     std, mean = torch.std_mean(torch.cat(parts), dim=0, unbiased=False)
-    return mean, std.clamp_min(1e-4)
+    return mean.to(pool.device), std.clamp_min(1e-4).to(pool.device)
 
 
 def fold(model, w, b, pool):
@@ -95,14 +98,20 @@ class Joint:
 
     def step(self, train, groups):
         idx, layout, pos, neg, weight = train["index"].batch(groups, train["x"].device)
+        # Large caches can stay on the host. Only the current competition
+        # and its labels have to be resident on the training device.
+        device = self.w.device
+        layout, pos, neg, weight = (t.to(device) for t in (layout, pos, neg, weight))
         self.optimizer.zero_grad(set_to_none=True)
-        z, a = conv.predict(train["x"][idx], self.folded())
-        base = train["base"][idx]
+        z, a = conv.predict(train["x"][idx].to(device), self.folded())
+        base = train["base"][idx].to(device)
         ranking = conv.rank_loss(z, layout, pos, neg)
         mask = pos | neg
         aux = (
             0.15
-            * F.binary_cross_entropy_with_logits(z, train["y"][idx], reduction="none")
+            * F.binary_cross_entropy_with_logits(
+                z, train["y"][idx].to(device), reduction="none"
+            )
             + 0.02 * (z - base[:, 0]).square()
             + 4.0 * (a - base[:, 1]).square()
         )

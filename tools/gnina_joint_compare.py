@@ -1,4 +1,4 @@
-"""Tabulate four scorers after checking the saved Runs N' Poses panels."""
+"""Tabulate four or five scorers after checking the saved Runs N' Poses panels."""
 
 import argparse
 import csv
@@ -17,16 +17,20 @@ def _panels(root):
     return results
 
 
-def matched_rows(original, radial, conv, joint):
+def matched_rows(original, radial, conv, joint, diverse=None):
     """Check every run against the original before extracting aggregate metrics."""
     runs = {"radial": radial, "conv": conv, "joint": joint}
+    comparison = "joint"
+    if diverse is not None:
+        runs["diverse"] = diverse
+        comparison = "diverse"
     for root in runs.values():
         compare(original, root)
     panels = {name: _panels(root) for name, root in runs.items()}
     rows = []
     for method in METHODS:
         for scope in ("strict", "broad", "novel"):
-            result = panels["joint"][method][scope]
+            result = panels[comparison][method][scope]
             metrics = {"fast": result["metrics"]["fast"]}
             for name, run in panels.items():
                 metrics[name] = run[method][scope]["metrics"]["candidate"]
@@ -50,13 +54,19 @@ def matched_rows(original, radial, conv, joint):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Differences, paired intervals and affinity drift compare joint with fast.",
+        epilog="Differences, paired intervals and affinity drift compare the diverse "
+        "run (joint by default) with fast.",
     )
     for key in ("original", "radial", "conv", "joint"):
         parser.add_argument(key, type=Path)
+    parser.add_argument(
+        "--diverse",
+        type=Path,
+        help="Include the diverse training run and compare it with fast.",
+    )
     parser.add_argument("--csv", required=True, type=Path)
     args = parser.parse_args()
-    rows = matched_rows(args.original, args.radial, args.conv, args.joint)
+    rows = matched_rows(args.original, args.radial, args.conv, args.joint, args.diverse)
     with args.csv.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()

@@ -129,7 +129,10 @@ def export(model, path):
 
 @torch.no_grad()
 def validate(model, valid):
-    parts = [torch.stack(predict(x, model), dim=1) for x in valid["x"].split(256)]
+    device = model["unit5_conv.weight"].device
+    parts = [
+        torch.stack(predict(x.to(device), model), dim=1) for x in valid["x"].split(256)
+    ]
     output = torch.cat(parts).cpu().numpy()
     if not np.isfinite(output).all():
         raise ValueError("Nonfinite validation predictions")
