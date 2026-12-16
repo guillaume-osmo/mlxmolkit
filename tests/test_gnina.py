@@ -96,7 +96,27 @@ def test_pool_order(shape):
     first = shape[1] == 28
     x = mx.random.uniform(shape=shape, key=mx.random.key(73))
     for grids in (x, x[..., ::-1]):
-        np.testing.assert_array_equal(
-            np.asarray(_pool(grids, first, True)),
-            np.asarray(_pool(grids, first, False)),
-        )
+        actual = np.asarray(_pool(grids, first, True))
+        expected = np.asarray(_pool(grids, first, False))
+        if first:
+            assert actual.shape[-1] == 32
+            np.testing.assert_array_equal(actual[..., 28:], 0)
+            actual = actual[..., :28]
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_first_convolution_padding():
+    import mlx.core as mx
+
+    from mlxmolkit.gnina import _pool
+
+    if mx.default_device() != mx.gpu:
+        pytest.skip("requires Metal")
+    grids = mx.random.uniform(shape=(2, 28, 48, 48, 48), key=mx.random.key(82))
+    w = mx.random.uniform(
+        low=-1, high=1, shape=(32, 3, 3, 3, 28), key=mx.random.key(84)
+    )
+    original = mx.conv3d(_pool(grids, True, False), w, padding=1)
+    padded = mx.pad(w, [(0, 0)] * 4 + [(0, 4)])
+    fused = mx.conv3d(_pool(grids, True, True), padded, padding=1)
+    np.testing.assert_array_equal(np.asarray(original), np.asarray(fused))

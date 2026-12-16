@@ -10,7 +10,7 @@ import mlx.core as mx
 @lru_cache(maxsize=1)
 def _pool_kernel():
     return mx.fast.metal_kernel(
-        name="crossdock_pool",
+        name="crossdock_pool_aligned",
         input_names=["x"],
         output_names=["out"],
         source="""
@@ -44,8 +44,10 @@ def _pool_kernel():
         }
         if constexpr (FIRST) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint j = tid; j < C * 32; j += 256) {
-                out[group * C * 32 + j] = tile[j % C * 33 + j / C];
+            // Fill MLX conv3d's 32-channel input directly. Four lanes
+            // supply padding without reading beyond the 28-channel tile.
+            for (uint j = tid; j < 32 * 32; j += 256) {
+                out[group * 1024 + j] = j % 32 < C ? tile[j % 32 * 33 + j / 32] : 0.0f;
             }
         }
         """,
@@ -57,8 +59,8 @@ def _pool(x, first, metal):
         n, c, d, h, width = x.shape
     else:
         n, d, h, width, c = x.shape
-    shape = (n, d // 2, h // 2, width // 2, c)
     if metal and mx.default_device() == mx.gpu and x.size < 2**32:
+        shape = (n, d // 2, h // 2, width // 2, 32 if first else c)
         threads = n * (shape[1] ** 3 // 32) * 256 if first else x.size // 8
         return _pool_kernel()(
             inputs=[x],
@@ -108,6 +110,11 @@ class CrossDock2018:
                 if value is None or value.shape != dims or value.dtype != mx.float32:
                     raise ValueError(f"Expected float32 {key} with shape {dims}")
 
+        # Reuse the matching zero-padded filter across inference calls.
+        self._padded_weight = mx.pad(
+            self.weights["unit1_conv.weight"], [(0, 0)] * 4 + [(0, 4)]
+        )
+
     def __call__(self, grids: mx.array, *, metal: bool = True) -> Prediction:
         """Score float32 GNINA grids in Torch order (N, 28, 48, 48, 48)."""
         if grids.shape[1:] != (28, 48, 48, 48) or not grids.shape[0]:
@@ -120,7 +127,10 @@ class CrossDock2018:
             name = f"unit{i}_conv"
             if i % 2:
                 x = _pool(x, i == 1, metal)
-                x = mx.conv3d(x, w[name + ".weight"], padding=1)
+                weight = w[name + ".weight"]
+                if i == 1 and x.shape[-1] == 32:
+                    weight = self._padded_weight
+                x = mx.conv3d(x, weight, padding=1)
             else:
                 x = x @ w[name + ".weight"][:, 0, 0, 0, :].T
             bias = w[name + ".bias"]

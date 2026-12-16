@@ -66,3 +66,30 @@ warm-ups, with grids already on device. Small differences can vary between runs.
 | 16 | 3.960 | 3.575 | 1.108× |
 | 32 | 9.444 | 8.042 | 1.174× |
 | 64 | 18.203 | 15.100 | 1.206× |
+
+## First 3D convolution
+
+On MLX 0.31.2 the first 3D convolution pads the 28 input channels to 32.
+The Metal pooling kernel now writes four trailing zeros per voxel during
+the transpose. The model pads the first filter once. This avoids a separate
+copy of the pooled batch and retains MLX's native convolution arithmetic.
+The table above describes the earlier pooling change at d9e21c8.
+
+Compared with d9e21c8 on the same M3 Max, four independent runs of the
+benchmark protocol above used the previous Metal scorer as the baseline.
+Each run checked exact equality of both output arrays against that version.
+The ranges below are the minimum and maximum ratios of median call times
+across the four runs. Small batches were sensitive to run-to-run noise.
+
+| Batch | Throughput change vs d9e21c8 |
+| ---: | ---: |
+| 1 | +0.2% to +6.7% |
+| 4 | −3.5% to +8.0% |
+| 8 | −4.4% to +10.0% |
+| 16 | +1.7% to +7.6% |
+| 32 | +6.9% to +9.2% |
+| 64 | +5.3% to +9.9% |
+
+The standard benchmark still compares against the original plain MLX
+path (`metal=False`). These are forward-pass measurements on synthetic
+grids and exclude file I/O, grid construction and docking search.
