@@ -69,6 +69,8 @@ training mixtures on the same validation sets.
 The [shared GNINA ensemble](gnina-ensemble.md) combines the two
 rankers in one MLX pass and measures its accuracy, probability
 calibration and latency against both members and GNINA fast.
+The [post-June 2025 validation](gnina-post.md) evaluates whether frozen
+GNINA rankers can improve pose selection on newly released complexes.
 
 For pretyped inputs, use the GNINA 1.3 channel maps and the default ligand
 centroid with no random rotation. The grid builder accepts paths or bytes.
