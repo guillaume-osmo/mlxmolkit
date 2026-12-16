@@ -5,6 +5,9 @@ head reduced log loss on the external data. Its apparent Top-1 gain in
 the pilot did not carry over. We froze the same three checkpoints before
 scoring and used no external labels for fitting or model selection.
 
+The [direct ranking follow-up](gnina-rank.md) reuses this panel with
+a separately trained pairwise head and verifies the baseline scores.
+
 ## What changed
 
 On 137 systems with no known Pfam overlap with the pilot, the new head
