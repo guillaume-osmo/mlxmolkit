@@ -5,6 +5,9 @@ convolution improved the number of correct first choices on broad GNINA
 and all three Vina subsets. It tied the primary strict GNINA result, and
 every paired Top-1 interval includes zero. The model remains experimental.
 
+The [joint training follow-up](gnina-joint.md) starts from this convolution
+and the previous radial head, then updates both on the same training data.
+
 ## Matched external results
 
 The same [Runs N' Poses systems](gnina-external.md) were rescored on MLX.
