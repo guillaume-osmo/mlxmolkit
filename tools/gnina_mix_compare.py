@@ -50,10 +50,30 @@ def cluster_test(records):
     return {"nonzero_clusters": len(nonzero), "top1_signflip_p": signflip(nonzero)}
 
 
-def matched_rows(original, previous, raw, calibrated, *, control, pilot=None):
+def member_agreement(keys, records):
+    """Distinguish different first picks from complementary correct answers."""
+    indices = np.array(
+        [
+            [np.argmax(records[name][k]["scores"]["candidate"]) for k in keys]
+            for name in ("previous", "joint", "calibrated")
+        ]
+    )
+    rmsd = np.asarray([records["calibrated"][k]["rmsd"] for k in keys])
+    a, b, ensemble = rmsd[np.arange(len(keys)), indices] <= 2
+    return {
+        "members_changed_pick": int((indices[0] != indices[1]).sum()),
+        "previous_correct_joint_wrong": int((a & ~b).sum()),
+        "joint_correct_previous_wrong": int((b & ~a).sum()),
+        "ensemble_correct_both_wrong": int((ensemble & ~a & ~b).sum()),
+        "ensemble_wrong_both_correct": int((~ensemble & a & b).sum()),
+    }
+
+
+def compare_members(original, members, raw, calibrated, *, control, pilot=None):
+    """Compare a calibrated fit with fast, named references and calibration controls."""
     roots = {
         "fast": original,
-        "previous": previous,
+        **members,
         "fast_calibrated": control,
         "raw": raw,
         "calibrated": calibrated,
@@ -62,10 +82,12 @@ def matched_rows(original, previous, raw, calibrated, *, control, pilot=None):
     for row, keys, records in matched_panels(roots, pilot):
         current = [records["calibrated"][k] for k in keys]
         row["systems_with_correct_pose"] = sum(min(r["rmsd"]) <= 2.0 for r in current)
+        if "previous" in members and "joint" in members:
+            row.update(member_agreement(keys, records))
         row.update(cluster_test(current))
         # Reuse the paired estimator with a different reference in the fast
         # slot. The two calibration comparisons only need probability metrics.
-        for name in ("previous", "fast_calibrated", "raw"):
+        for name in (*members, "fast_calibrated", "raw"):
             paired = []
             for key, record in zip(keys, current, strict=True):
                 prior = records[name][key]["scores"]["candidate"]
@@ -78,7 +100,7 @@ def matched_rows(original, previous, raw, calibrated, *, control, pilot=None):
                     }
                 )
             stats = paired_fields(summarize(paired))
-            if name == "previous":
+            if name in members:
                 stats.update(cluster_test(paired))
             else:
                 stats = {
@@ -89,26 +111,30 @@ def matched_rows(original, previous, raw, calibrated, *, control, pilot=None):
     return rows
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("original", "previous", "raw", "calibrated"):
+def matched_rows(original, previous, raw, calibrated, *, control, pilot=None):
+    return compare_members(
+        original, {"previous": previous}, raw, calibrated, control=control, pilot=pilot
+    )
+
+
+def comparison_cli(description, member_names, compare):
+    parser = argparse.ArgumentParser(description=description)
+    for name in ("original", *member_names, "raw", "calibrated"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--control", required=True, type=Path, help="Calibrated fast")
     parser.add_argument("--pilot", type=Path, help="Pilot data for scaffold check")
     parser.add_argument("--csv", required=True, type=Path)
-    args = parser.parse_args()
-    rows = matched_rows(
-        args.original,
-        args.previous,
-        args.raw,
-        args.calibrated,
-        control=args.control,
-        pilot=args.pilot,
-    )
-    with args.csv.open("w", newline="") as stream:
+    args = vars(parser.parse_args())
+    output = args.pop("csv")
+    rows = compare(**args)
+    with output.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
+
+
+def main():
+    comparison_cli(__doc__, ("previous",), matched_rows)
 
 
 if __name__ == "__main__":

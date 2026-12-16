@@ -91,15 +91,21 @@ class Prediction(NamedTuple):
 
 
 class CrossDock2018:
-    """Load converted weights. No Torch dependency at inference time."""
+    """Load a converted scorer or a pair sharing CNN units 1–4."""
 
     def __init__(self, path):
         self.weights = mx.load(str(path))
+        # A shared-trunk ensemble stacks two 128-channel final convolutions.
+        # Check both readouts and the final convolution against the same width.
+        pose = self.weights.get("pose_output.weight")
+        if pose is None or pose.shape not in ((2, 128 * 216), (2, 256 * 216)):
+            raise ValueError("Expected pose_output.weight for 128 or 256 channels")
+        self.feature_channels = pose.shape[1] // 216
         shapes = {
-            "pose_output": (2, 27648),
-            "affinity_output": (1, 27648),
+            "pose_output": (2, self.feature_channels * 216),
+            "affinity_output": (1, self.feature_channels * 216),
         }
-        channels = (28, 32, 32, 64, 64, 128)
+        channels = (28, 32, 32, 64, 64, self.feature_channels)
         for i, (cin, cout) in enumerate(itertools.pairwise(channels), 1):
             k = 3 if i % 2 else 1
             shapes[f"unit{i}_conv"] = (cout, k, k, k, cin)
@@ -116,7 +122,7 @@ class CrossDock2018:
         )
 
     def features(self, grids: mx.array, *, metal: bool = True) -> mx.array:
-        """Return the frozen CNN activations in training order (N, 128, 6, 6, 6)."""
+        """Return (N, C, 6, 6, 6) activations, with 128 channels per member."""
         if grids.shape[1:] != (28, 48, 48, 48) or not grids.shape[0]:
             raise ValueError("Expected a nonempty (N, 28, 48, 48, 48) grid batch")
         if grids.dtype != mx.float32:
@@ -140,8 +146,10 @@ class CrossDock2018:
 
     def predict_features(self, activations: mx.array) -> Prediction:
         """Apply the trained heads to channel-first activations."""
-        if activations.shape[1:] != (128, 6, 6, 6):
-            raise ValueError("Expected (N, 128, 6, 6, 6) activations")
+        if activations.shape[1:] != (self.feature_channels, 6, 6, 6):
+            raise ValueError(
+                f"Expected (N, {self.feature_channels}, 6, 6, 6) activations"
+            )
         w = self.weights
         features = activations.reshape(activations.shape[0], -1)
         logits = features @ w["pose_output.weight"].T + w["pose_output.bias"]

@@ -66,6 +66,9 @@ probability calibration against a calibration-only control on fast.
 The [joint CrossDocked and DecoyDB study](gnina-mix.md) expands the
 DecoyDB training set from 535 to 2,854 complexes and compares two
 training mixtures on the same validation sets.
+The [shared GNINA ensemble](gnina-ensemble.md) combines the two
+rankers in one MLX pass and measures its accuracy, probability
+calibration and latency against both members and GNINA fast.
 
 For pretyped inputs, use the GNINA 1.3 channel maps and the default ligand
 centroid with no random rotation. The grid builder accepts paths or bytes.
