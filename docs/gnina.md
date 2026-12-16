@@ -43,3 +43,26 @@ predicts poses. A ligand-only student would assign identical predictions
 to different poses of the same molecule in different pockets. Distillation
 would therefore require different inputs and validation from ligand-only
 property prediction. No student or Uni-Mol weights are included here.
+
+## Metal pooling
+
+The default GPU inference path pools eight voxels in MLX reduction order,
+transposes the first pooled grid in threadgroup memory, and compiles bias
+plus ReLU together. Use `model(grids, metal=False)` for the original MLX
+operations, including when differentiating through the model. The custom
+Metal kernel is for forward inference only.
+
+Run `python -m tools.benchmark_gnina crossdock.npz` from the repository root.
+On an M3 Max with MLX 0.31.2, the two paths returned identical float32
+log probabilities and affinities for these synthetic sparse grids. Times are
+medians of 40 synchronized calls per path in alternating order after three
+warm-ups, with grids already on device. Small differences can vary between runs.
+
+| Batch | Original ms | Optimized ms | Speedup |
+| ---: | ---: | ---: | ---: |
+| 1 | 1.125 | 1.050 | 1.072× |
+| 4 | 1.522 | 1.487 | 1.023× |
+| 8 | 2.332 | 2.149 | 1.085× |
+| 16 | 3.960 | 3.575 | 1.108× |
+| 32 | 9.444 | 8.042 | 1.174× |
+| 64 | 18.203 | 15.100 | 1.206× |

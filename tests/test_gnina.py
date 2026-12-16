@@ -43,6 +43,9 @@ def test_upstream(tmp_path):
     with torch.no_grad():
         expected = reference(torch.from_numpy(grids))
     actual = model(mx.array(grids))
+    baseline = model(mx.array(grids), metal=False)
+    for new, old in zip(actual, baseline, strict=True):
+        np.testing.assert_array_equal(np.asarray(new), np.asarray(old))
     for a, b in zip(actual, expected):
         print("absolute errors", np.abs(np.asarray(a) - b.numpy()))
         np.testing.assert_allclose(np.asarray(a), b.numpy(), rtol=1e-6, atol=1e-5)
@@ -78,3 +81,22 @@ def test_heads_and_batch(tmp_path):
     np.testing.assert_allclose(
         np.asarray(result.cnn_score), [0.5, 1 / (1 + np.exp(-1))], atol=1e-6
     )
+
+
+@pytest.mark.parametrize(
+    "shape", [(2, 28, 48, 48, 48), (2, 24, 24, 24, 32), (2, 12, 12, 12, 64)]
+)
+def test_pool_order(shape):
+    import mlx.core as mx
+
+    from mlxmolkit.gnina import _pool
+
+    if mx.default_device() != mx.gpu:
+        pytest.skip("requires Metal")
+    first = shape[1] == 28
+    x = mx.random.uniform(shape=shape, key=mx.random.key(73))
+    for grids in (x, x[..., ::-1]):
+        np.testing.assert_array_equal(
+            np.asarray(_pool(grids, first, True)),
+            np.asarray(_pool(grids, first, False)),
+        )
