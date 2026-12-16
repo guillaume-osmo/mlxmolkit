@@ -94,22 +94,18 @@ inline void angle_bend_g(
     float ka, float theta0, bool is_linear
 ) {
     AngleData ad = angle_internals(pos, i1, i2, i3);
-    float sinTsq = 1.0f - ad.cosT * ad.cosT;
-    if (sinTsq < 1e-16f) return;
-    float inv_neg_sinT = -rsqrt(max(sinTsq, 1e-16f));
-    float dtheta = ad.theta_deg - theta0;
-
-    float de;
-    if (is_linear) {
-        float sinT = sqrt(max(sinTsq, 0.0f));
-        de = -143.9325f * ka * sinT;
-    } else {
+    // For a linear centre E=k(1+cos(theta)). The cosine can round to -1
+    // while the Cartesian derivative is still nonzero.
+    float cf = 143.9325f * ka;
+    if (!is_linear) {
+        float sinTsq = 1.0f - ad.cosT * ad.cosT;
+        if (sinTsq < 1e-16f) return;
+        float dtheta = ad.theta_deg - theta0;
         float c1 = 143.9325f * DEG_TO_RAD;
         float cbf = -0.4f * DEG_TO_RAD * 1.5f;
-        de = c1 * ka * dtheta * (1.0f + cbf * dtheta);
+        float de = c1 * ka * dtheta * (1.0f + cbf * dtheta);
+        cf = de * -rsqrt(max(sinTsq, 1e-16f));
     }
-    float cf = de * inv_neg_sinT;
-
     float r1h[3], r2h[3];
     for (int d = 0; d < 3; d++) { r1h[d] = ad.r1[d] * ad.inv_d1; r2h[d] = ad.r2[d] * ad.inv_d2; }
 
@@ -492,7 +488,7 @@ inline void scale_grad_serial(device float* grad, int n_terms, thread float& gra
         grad[i] *= scale;
         max_grad = max(max_grad, abs(grad[i]));
     }
-    while (max_grad > GRAD_CAP) {
+    while (max_grad > GRAD_CAP && isfinite(max_grad)) {
         scale *= 0.5f;
         max_grad = 0.0f;
         for (int i = 0; i < n_terms; i++) {
@@ -574,20 +570,18 @@ inline float ele_f(const device float* pos, int i1, int i2,
 inline void angle_bend_g_role(const device float* pos, thread float* acc, int role,
     int i1, int i2, int i3, float ka, float theta0, bool is_linear) {
     AngleData ad = angle_internals(pos, i1, i2, i3);
-    float sinTsq = 1.0f - ad.cosT * ad.cosT;
-    if (sinTsq < 1e-16f) return;
-    float inv_neg_sinT = -rsqrt(max(sinTsq, 1e-16f));
-    float dtheta = ad.theta_deg - theta0;
-    float de;
-    if (is_linear) {
-        float sinT = sqrt(max(sinTsq, 0.0f));
-        de = -143.9325f * ka * sinT;
-    } else {
+    // For a linear centre E=k(1+cos(theta)). The cosine can round to -1
+    // while the Cartesian derivative is still nonzero.
+    float cf = 143.9325f * ka;
+    if (!is_linear) {
+        float sinTsq = 1.0f - ad.cosT * ad.cosT;
+        if (sinTsq < 1e-16f) return;
+        float dtheta = ad.theta_deg - theta0;
         float c1 = 143.9325f * DEG_TO_RAD;
         float cbf = -0.4f * DEG_TO_RAD * 1.5f;
-        de = c1 * ka * dtheta * (1.0f + cbf * dtheta);
+        float de = c1 * ka * dtheta * (1.0f + cbf * dtheta);
+        cf = de * -rsqrt(max(sinTsq, 1e-16f));
     }
-    float cf = de * inv_neg_sinT;
     float r1h[3], r2h[3];
     for (int d = 0; d < 3; d++) { r1h[d] = ad.r1[d] * ad.inv_d1; r2h[d] = ad.r2[d] * ad.inv_d2; }
     for (int d = 0; d < 3; d++) {
@@ -787,7 +781,7 @@ inline float scale_grad_parallel(device float* grad, int n_terms, float scale,
         lmax = max(lmax, abs(grad[i]));
     }
     float max_grad = tg_reduce_max_v(lmax, red, tid, tg_size);
-    while (max_grad > GRAD_CAP) {
+    while (max_grad > GRAD_CAP && isfinite(max_grad)) {
         scale *= 0.5f;
         lmax = 0.0f;
         for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
@@ -797,4 +791,137 @@ inline float scale_grad_parallel(device float* grad, int n_terms, float scale,
         max_grad = tg_reduce_max_v(lmax, red, tid, tg_size);
     }
     return scale;
+}
+
+// A nearly collinear triple with a bent equilibrium geometry can generate
+// enormous torsional derivatives. Move its centre away from the line in the
+// current bend plane before learning any inverse curvature from such a step.
+// This is only a trial direction. Acceptance still requires lower MMFF energy.
+// MLX passes short input buffers via the constant address space.
+template<typename AngleIndices, typename AngleParameters>
+inline bool mmff_bend_direction(const device float* pos, device float* direction,
+                                AngleIndices trips, AngleParameters params,
+                                int begin, int end) {
+    bool found = false;
+    for (int t = begin; t < end; ++t) {
+        if (params[3*t+2] > 0.5f || params[3*t+1] >= 165.0f) continue;
+        int i = 3*trips[3*t], j = 3*trips[3*t+1], k = 3*trips[3*t+2];
+        float3 centre = float3(pos[j], pos[j+1], pos[j+2]);
+        float3 a = float3(pos[i], pos[i+1], pos[i+2]) - centre;
+        float3 b = float3(pos[k], pos[k+1], pos[k+2]) - centre;
+        if (dot(a,a) < 1e-12f || dot(b,b) < 1e-12f) continue;
+        a = normalize(a);
+        b = normalize(b);
+        if (dot(a,b) > -0.99999f) continue;
+        float3 bend = cross(cross(a,b),a);
+        if (dot(bend,bend) < 1e-12f) {
+            float3 axis = abs(a.x) < 0.8f ? float3(1,0,0) : float3(0,1,0);
+            bend = cross(axis,a);
+        }
+        bend = normalize(bend);
+        for (int d = 0; d < 3; ++d) direction[j+d] -= 0.25f * bend[d];
+        found = true;
+    }
+    return found;
+}
+
+// Shared convergence criterion for both threadgroup minimizers.
+inline bool mmff_converged(const device float* grad, const device float* pos,
+                           int n, float energy, float scale, float grad_tol, float force_tol,
+                           threadgroup float* red, uint tid, uint size) {
+    float local = 0.0f;
+    for (int i = (int)tid; i < n; i += (int)size) {
+        float g = abs(grad[i]);
+        if (force_tol == 0.0f) g *= max(abs(pos[i]), 1.0f);
+        local = max(local, isfinite(g) ? g : INFINITY);
+    }
+    float peak = tg_reduce_max_v(local, red, tid, size);
+    if (!isfinite(energy) || !isfinite(peak)) return false;
+    return force_tol > 0.0f ? peak <= force_tol : peak / max(energy * scale, 1.0f) < grad_tol;
+}
+
+#if GRAD_MODE == 1
+#define MMFF_RAW_GRADIENT() MMFF_PAR_GRADIENT()
+#define MMFF_SCALE_GRADIENT() \
+    grad_scale_l = scale_grad_parallel(my_grad, n_terms, grad_scale_l, tid, tg_size, tg_reduce)
+#else
+#define MMFF_RAW_GRADIENT() { \
+    threadgroup_barrier(mem_flags::mem_device); \
+    float discarded = 0.0f; \
+    SEQ_COMPUTE_EG(discarded); \
+}
+#define MMFF_SCALE_GRADIENT() { \
+    if (tid == 0) { \
+        scale_grad_serial(my_grad, n_terms, grad_scale_l, false); \
+        tg_grad_scale_shared = grad_scale_l; \
+    } \
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+    grad_scale_l = tg_grad_scale_shared; \
+}
+#endif
+
+// Try bending only initially degenerate triples, before the first gradient
+// sets the optimizer scale. Close to 180 degrees, roundoff can reverse
+// the bend normal. Try both signs before each halving of the step length.
+// Accept one step only if the full energy falls.
+// The initial geometry is restored exactly if all trial lengths fail.
+
+#define MMFF_INITIAL_BEND() { \
+    if (tid == 0) { \
+        for (int i = 0; i < n_terms; ++i) my_dir[i] = 0.0f; \
+        tg_bend = mmff_bend_direction(out_pos, work_dir, angle_trips, angle_params, a_s, a_e); \
+    } \
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+    if (tg_bend) { \
+        parallel_copy(my_old_pos, my_pos, n_terms, tid, tg_size); \
+        for (int attempt = 0; attempt < 18; ++attempt) { \
+            float lam = ((attempt & 1) ? -1.0f : 1.0f) / float(1 << (attempt / 2)); \
+            for (int i = (int)tid; i < n_terms; i += (int)tg_size) \
+                my_pos[i] = my_old_pos[i] + lam * my_dir[i]; \
+            threadgroup_barrier(mem_flags::mem_device); \
+            float trial; \
+            PAR_COMPUTE_E(trial); \
+            if (isfinite(trial) && trial < energy) { \
+                energy = trial; \
+                first_iter = 1; \
+                break; \
+            } \
+        } \
+        if (first_iter == 0) parallel_copy(my_pos, my_old_pos, n_terms, tid, tg_size); \
+        threadgroup_barrier(mem_flags::mem_device); \
+    } \
+}
+
+// At the FP32 energy floor, integrate the slope along the *actual* rounded
+// displacement in absolute-force mode. The scaled mode keeps the existing
+// approximate Wolfe test. Restore the old gradient on every rejected trial.
+
+#define MMFF_CHECK_TRIAL(OLD_GRAD) { \
+    float delta_e = trial_e - old_energy; \
+    float noise = 1.6e-6f * (fabs(old_energy) + 8.0f); \
+    bool near_floor = absolute_force \
+        ? fabs(delta_e) < 0.001f && -lam * slope < 0.001f \
+        : !accept && fabs(delta_e) <= noise && -lam * slope <= 4.0f * noise * grad_scale_l; \
+    if (isfinite(delta_e) && near_floor) { \
+        parallel_copy(OLD_GRAD, my_grad, n_terms, tid, tg_size); \
+        MMFF_RAW_GRADIENT(); \
+        if (absolute_force) { \
+            float before = 0.0f, after = 0.0f; \
+            for (int i = (int)tid; i < n_terms; i += (int)tg_size) { \
+                float step = my_pos[i] - my_old_pos[i]; \
+                before += step * OLD_GRAD[i]; \
+                after += step * my_grad[i]; \
+            } \
+            tg_reduce[tid] = before; \
+            before = tg_reduce_sum(tg_reduce, tid, tg_size); \
+            tg_reduce[tid] = after; \
+            after = tg_reduce_sum(tg_reduce, tid, tg_size); \
+            accept = before < 0.0f && before + after <= 2.0f * FUNCTOL * before; \
+        } else { \
+            float last = parallel_dot(my_dir, my_grad, n_terms, tid, tg_size, tg_reduce) * grad_scale_l; \
+            accept = isfinite(last) && last >= 0.9f * slope && last <= -0.8f * slope; \
+        } \
+        if (accept) trial_gradient_ready = true; \
+        else parallel_copy(my_grad, OLD_GRAD, n_terms, tid, tg_size); \
+    } \
 }

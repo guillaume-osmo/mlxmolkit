@@ -58,8 +58,8 @@ class ConformerResult:
     """Result for one molecule.
 
     The per-conformer lists (positions_3d, energies, converged, stereo_ok,
-    fail_cause, fail_stage) are parallel. By default they hold only accepted
-    conformers -- at most the k requested, fewer (possibly none) if the
+    fail_cause, fail_stage, max_abs_force) are parallel. By default they hold
+    only accepted conformers -- at most the k requested, fewer (possibly none) if the
     molecule ran out of attempts -- so fail_cause is None and stereo_ok True
     throughout. With ``return_failed=True`` the rejected attempts are listed
     too, in attempt order, with their cause.
@@ -86,6 +86,8 @@ class ConformerResult:
     n_attempted: int = 0
     # Rejected attempts by EmbedFailureCause name, over all attempts.
     n_failed_by_cause: Dict[str, int] = field(default_factory=dict)
+    # Parallel to positions_3d. None if no force check ran on this attempt.
+    max_abs_force: List[Optional[float]] = field(default_factory=list)
 
 
 @dataclass
@@ -329,6 +331,33 @@ class _Context:
     fourth_dim_weight: float
     chiral_weight: float
     return_failed: bool
+    mmff_max_force: Optional[float]
+    auto_etk: bool
+
+
+def _continue_etk(
+    ctx: _Context, batch: SharedConstraintBatch, mol: np.ndarray, reference: np.ndarray,
+    xyz: np.ndarray, energies: np.ndarray, status: np.ndarray,
+) -> None:
+    """Warm-start only unfinished rows, retaining the original DG restraints."""
+    starts = batch.conf_atom_starts
+    for _ in range(2):
+        pending = np.flatnonzero(status != 0)
+        if not len(pending):
+            break
+        subset = pack_per_conformer_etk_batch(
+            ctx.etk_concat, ctx.mol_n_atoms, mol[pending],
+            _take_confs(reference, starts, pending, 3),
+        )
+        new_xyz, new_e, new_s = etk_minimize_shared(
+            subset, _take_confs(xyz, starts, pending, 3), max_iters=ctx.etk_max_iters,
+        )
+        for j, c in enumerate(pending):
+            if np.isfinite(new_e[j]) and (new_s[j] == 0 or new_e[j] < energies[c]):
+                a, b = starts[c:c + 2] * 3
+                k = int(subset.conf_atom_starts[j]) * 3
+                xyz[a:b] = new_xyz[k:k + (b - a)]
+                energies[c], status[c] = new_e[j], new_s[j]
 
 
 def _run_attempts(att_mol: np.ndarray, seeds: List[tuple], ctx: _Context) -> dict:
@@ -361,14 +390,19 @@ def _run_attempts(att_mol: np.ndarray, seeds: List[tuple], ctx: _Context) -> dic
 
     # ---- Stage 1c: RDKit's checks on the DG output ----
     cause = cg.check_dg_stage(dg_out, batch4.conf_atom_starts, att_mol, ctx.gate, dg_e)
+    strict = ctx.mmff_max_force is not None
+    if strict:
+        cause[(cause == cg.PASS) & (dg_s != 0)] = EmbedFailureCause.FIRST_MINIMIZATION
     stage = np.where(cause != cg.PASS, _STAGE_DG, _STAGE_NONE).astype(np.int8)
     stereo_ok = np.zeros(C, dtype=bool)
     energy = dg_e.astype(np.float64)
     converged = dg_s == 0
     mmff_applied = np.zeros(C, dtype=bool)
+    max_force = [None] * C
     positions: List[Optional[np.ndarray]] = [None] * C
     out = dict(cause=cause, stage=stage, stereo_ok=stereo_ok, energy=energy,
-               converged=converged, mmff_applied=mmff_applied, positions=positions)
+               converged=converged, mmff_applied=mmff_applied, positions=positions,
+               max_abs_force=max_force)
 
     keep = np.flatnonzero((cause == cg.PASS) | ctx.return_failed)
     if len(keep) == 0:
@@ -376,11 +410,20 @@ def _run_attempts(att_mol: np.ndarray, seeds: List[tuple], ctx: _Context) -> dic
     kmol = att_mol[keep]
 
     # ---- Stage 2: 4D→3D collapse (re-minimize with heavy 4th-dim penalty) ----
-    sub4, _ = _pack_dg(dgp, kmol, 4)
-    collapsed, _, _ = dg_minimize_shared(
+    sub4, sub_mols = _pack_dg(dgp, kmol, 4)
+    collapsed, collapse_e, collapse_s = dg_minimize_shared(
         sub4, _take_confs(dg_out, batch4.conf_atom_starts, keep, 4), max_iters=200,
         fourth_dim_weight=1.0, chiral_weight=0.2,
     )
+    if strict:
+        _dg_continue_unconverged(
+            sub4, [dgp[m] for m in sub_mols], collapsed, collapse_e, collapse_s,
+            max(400, ctx.dg_max_iters), 1.0, 0.2,
+        )
+        failed = keep[(cause[keep] == cg.PASS) & ((collapse_s != 0) | ~np.isfinite(collapse_e))]
+        cause[failed] = EmbedFailureCause.MINIMIZE_FOURTH_DIMENSION
+        stage[failed] = _STAGE_DG
+        converged[failed] = False
     pos3 = np.ascontiguousarray(collapsed.reshape(-1, 4)[:, :3]).ravel()
     cas3 = sub4.conf_atom_starts
 
@@ -398,6 +441,13 @@ def _run_attempts(att_mol: np.ndarray, seeds: List[tuple], ctx: _Context) -> dic
                           for t in ("torsion", "improper", "dist12", "dist13", "dist14", "angle"))
             if has_etk:
                 p_out, etk_e, etk_s = etk_minimize_shared(etk_batch, p_in, max_iters=ctx.etk_max_iters)
+                if strict:
+                    if ctx.auto_etk:
+                        _continue_etk(ctx, etk_batch, kmol[lo:hi], p_in, p_out, etk_e, etk_s)
+                    rows = keep[lo:hi]
+                    failed = rows[(cause[rows] == cg.PASS) & ((etk_s != 0) | ~np.isfinite(etk_e))]
+                    cause[failed] = EmbedFailureCause.ETK_MINIMIZATION
+                    stage[failed] = _STAGE_ETK
                 out3[int(cas3[lo]) * 3:int(cas3[hi]) * 3] = p_out
                 energy[keep[lo:hi]] += etk_e
                 converged[keep[lo:hi]] = etk_s == 0
@@ -408,6 +458,12 @@ def _run_attempts(att_mol: np.ndarray, seeds: List[tuple], ctx: _Context) -> dic
     stereo_ok[keep] = res.stereo_ok
     fresh = stage[keep] == _STAGE_NONE
     failed_now = fresh & ~res.passed
+    if strict:
+        # These two extra sanity checks run last, after stereo, finiteness
+        # and linear double bonds. Let MMFF repair an intermediate strain.
+        # The entire final gate still applies to every returned geometry.
+        failed_now &= ~np.isin(res.cause, [EmbedFailureCause.LINEAR_ANGLE,
+                                           EmbedFailureCause.BOND_LENGTH])
     cause[keep[failed_now]] = res.cause[failed_now]
     stage[keep[failed_now]] = _STAGE_ETK
     final3 = pos3.reshape(-1, 3)
@@ -420,10 +476,12 @@ def _run_attempts(att_mol: np.ndarray, seeds: List[tuple], ctx: _Context) -> dic
             mmol = kmol[local]
             vals, counts = _runs(mmol)
             mm_pos = _take_confs(pos3, cas3, local, 3)
-            mm_out, mm_e, mm_conv = mmff_minimize_nk(
+            mm = mmff_minimize_nk(
                 [ctx.mmff_params[m] for m in vals], counts.tolist(), mm_pos,
                 max_iters=ctx.mmff_max_iters, use_lbfgs=ctx.mmff_use_lbfgs,
+                max_force_tol=ctx.mmff_max_force, return_gradients=strict,
             )
+            mm_out, mm_e, mm_conv = mm[:3]
             mm_cas = np.concatenate([[0], np.cumsum(ctx.mol_n_atoms[mmol])])
             # ---- Stage 4b: final checks again -- MMFF runs after RDKit's last
             # check and can still invert a centre or keep a 180 deg angle.
@@ -431,10 +489,20 @@ def _run_attempts(att_mol: np.ndarray, seeds: List[tuple], ctx: _Context) -> dic
             g = keep[local]
             mmff_applied[g] = True
             energy[g] = mm_e
-            converged[g] = mm_conv
+            converged[g] = mm_conv & np.isfinite(mm_e)
             stereo_ok[g] = res2.stereo_ok
-            cause[g[~res2.passed]] = res2.cause[~res2.passed]
-            stage[g[~res2.passed]] = _STAGE_MMFF
+            cause[g] = res2.cause
+            # A solver rollback can restore finite input positions alongside
+            # a non-finite energy. Geometry checks alone cannot detect that.
+            cause[g[~np.isfinite(mm_e)]] = EmbedFailureCause.NON_FINITE
+            if strict:
+                peaks = np.maximum.reduceat(np.abs(mm[3]), mm_cas[:-1] * 3)
+                for c, peak in zip(g, peaks):
+                    max_force[c] = float(peak)
+                converged[g] &= np.isfinite(peaks) & (peaks <= ctx.mmff_max_force)
+                failed = g[(cause[g] == cg.PASS) & ~converged[g]]
+                cause[failed] = EmbedFailureCause.MMFF_MINIMIZATION
+            stage[g[cause[g] != cg.PASS]] = _STAGE_MMFF
             final3 = final3.copy()
             mm3 = mm_out.reshape(-1, 3)
             for j, c in enumerate(local):
@@ -493,6 +561,7 @@ def generate_conformers_nk(
     mmff_max_iters: int = 0,
     mmff_use_lbfgs: bool | None = None,
     mmff_variant: str = "MMFF94",
+    mmff_max_force: float | None = None,
     seed: int = 42,
     max_attempts: Optional[int] = None,
     max_rounds: int = 8,
@@ -538,7 +607,17 @@ def generate_conformers_nk(
         Molecules MMFF cannot type keep their ETK geometry (mmff_applied False,
         mmff_error set); the others are optimised.
     mmff_max_iters : int
-        L-BFGS iterations for MMFF stage.
+        BFGS or L-BFGS iterations for MMFF stage.
+    mmff_max_force : float, optional
+        Require convergence of every minimisation and an absolute final
+        MMFF Cartesian force component maximum at or below this value in
+        kcal/mol/Å. Requires run_mmff=True. Rejected attempts consume the
+        normal retry budget. Untypable molecules receive no conformers and
+        report mmff_error. Intermediate bond strain can proceed to MMFF,
+        but all checks apply at the final geometry. Each max_abs_force entry
+        holds the raw peak or None if MMFF did not run on that attempt.
+        Omitting the option keeps geometry-based acceptance and the
+        solver's scaled stopping criterion.
     seed : int
         Random seed. Attempt j of round r for molecule i starts from its own
         random stream seeded by (seed, i, j, r), so the output is identical
@@ -589,6 +668,13 @@ def generate_conformers_nk(
     ):
         raise ValueError("max_confs_per_batch must be a positive integer")
 
+    if mmff_max_force is not None:
+        if not run_mmff:
+            raise ValueError("mmff_max_force requires run_mmff=True")
+        limits = np.finfo(np.float32)
+        if isinstance(mmff_max_force, bool) or not limits.tiny <= mmff_max_force <= limits.max:
+            raise ValueError("mmff_max_force must be a positive, finite float32 value")
+
     # Determine which ETK stages to run based on variant
     run_etk = variant != "DG"
 
@@ -623,6 +709,7 @@ def generate_conformers_nk(
     if N == 0:
         return result
 
+    auto_etk = etk_max_iters == 0
     dg_max_iters, etk_max_iters, mmff_max_iters = _resolve_iteration_caps(
         dg_params_list, dg_max_iters, etk_max_iters, mmff_max_iters)
     base_entropy = seed if seed >= 0 else int(np.random.SeedSequence().entropy)
@@ -651,7 +738,7 @@ def generate_conformers_nk(
         dg_max_iters=dg_max_iters, etk_max_iters=etk_max_iters,
         mmff_max_iters=mmff_max_iters, mmff_use_lbfgs=bool(mmff_use_lbfgs),
         fourth_dim_weight=fourth_dim_weight, chiral_weight=chiral_weight,
-        return_failed=return_failed,
+        return_failed=return_failed, mmff_max_force=mmff_max_force, auto_etk=auto_etk,
     )
 
     # ---- Compute batch size ----
@@ -663,6 +750,11 @@ def generate_conformers_nk(
 
     per_conf_budget = ([max(1, int(max_attempts))] * N if max_attempts is not None
                        else [10 * n for n in mol_n_atoms])
+    if mmff_max_force is not None:
+        # Repeating the embedding cannot supply missing MMFF parameters.
+        for i, params in enumerate(mmff_params):
+            if params is None:
+                per_conf_budget[i] = 0
     attempted = [0] * N
     accepted: List[list] = [[] for _ in range(N)]   # (round, slot, record)
     rejected: List[list] = [[] for _ in range(N)]
@@ -688,7 +780,7 @@ def generate_conformers_nk(
                 code = int(out["cause"][j])
                 rec = (rnd, int(att_slot[a + j]), out["positions"][j], float(out["energy"][j]),
                        bool(out["converged"][j]), bool(out["stereo_ok"][j]), code,
-                       _STAGE_NAMES.get(int(out["stage"][j])))
+                       _STAGE_NAMES.get(int(out["stage"][j])), out["max_abs_force"][j])
                 if code == cg.PASS:
                     accepted[m].append(rec)
                 else:
@@ -702,7 +794,8 @@ def generate_conformers_nk(
     for m, mres in enumerate(result.molecules):
         kept = sorted(accepted[m], key=lambda r: (r[0], r[1]))[:int(k_list[m])]
         rows = sorted(kept + rejected[m], key=lambda r: (r[0], r[1]))
-        for _, _, pos, e, conv, ok, code, stage_name in rows:
+        for _, _, pos, e, conv, ok, code, stage_name, max_force in rows:
+            mres.max_abs_force.append(max_force)
             mres.positions_3d.append(pos)
             mres.energies.append(e)
             mres.converged.append(conv)

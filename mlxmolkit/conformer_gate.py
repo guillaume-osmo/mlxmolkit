@@ -49,13 +49,15 @@ marked "ETK only" are skipped after MMFF, see below):
   CH2 of CHEMBL107360 does (0.465) in 2 of 3 of RDKit's own conformers.
 * ``LINEAR_ANGLE`` (mlxmolkit): any bond angle above 175 deg at an sp2 or sp3
   atom. RDKit's 1-3 bounds make this unreachable for an RDKit embedding, but a
-  conformer can arrive at it in ETK, and MMFF cannot leave an exact 180 deg
-  angle (its bending gradient vanishes there).
+  conformer can arrive at it in ETK. The force-checked MMFF path can
+  recover a collinear start, so it enforces this check on the final geometry.
 * ``BOND_LENGTH`` (mlxmolkit): any bonded distance more than
   ``BOND_LENGTH_TOL`` (0.20 A after ETK, 0.25 A after MMFF) outside its
   bounds-matrix window. A sanity check, not a quality filter: RDKit's own
   ETKDGv3 conformers that pass every other check reach 0.144 A outside the
   window (bicyclo[3.3.1]nonane C-C at 1.41 A against [1.504, 1.524]).
+  As with LINEAR_ANGLE, an intermediate failure may proceed to force-checked
+  MMFF. The returned MMFF geometry must pass the full final gate.
 
 After MMFF, ``FINAL_CHIRAL_BOUNDS`` is skipped and the bond tolerance widened:
 the bounds matrix encodes UFF-like lengths, and an MMFF minimum legitimately
@@ -99,6 +101,7 @@ class EmbedFailureCause(enum.IntEnum):
     NON_FINITE = 100
     LINEAR_ANGLE = 101
     BOND_LENGTH = 102
+    MMFF_MINIMIZATION = 103
 
 
 PASS = -1  # cause code of an accepted conformer

@@ -34,12 +34,15 @@ _MSL_SOURCE_LBFGS_TG = (_KERNEL_DIR / "mmff_lbfgs_source_tg.metal").read_text()
 
 TG_SIZE = 32
 LBFGS_M = 8
+# Preserve more curvature information in shallow torsional modes when the
+# absolute-force criterion requires continued refinement past the energy floor.
+LBFGS_FORCE_M = 12
 MAX_ATOMS_METAL = 64
 
-# Kernel caches, keyed by gradient mode (GRAD_SERIAL / GRAD_GATHER)
+# Kernel caches, keyed by gradient mode and, for L-BFGS, history length.
 _mmff_kernel = None
 _mmff_kernel_tg: dict[int, object] = {}
-_mmff_kernel_lbfgs_tg: dict[int, object] = {}
+_mmff_kernel_lbfgs_tg: dict[tuple[int, int], object] = {}
 
 _CSR_INPUTS = ["csr_meta", "csr_off", "csr_ent2"]
 
@@ -92,6 +95,7 @@ def _pack_mmff_for_nk(
     conf_counts: List[int],
     *,
     use_lbfgs: bool = False,
+    lbfgs_m: int = LBFGS_M,
 ) -> dict:
     """Pack N molecules × k conformers into flat Metal buffers.
 
@@ -104,7 +108,7 @@ def _pack_mmff_for_nk(
     ):
         raise ValueError("conf_counts must contain one non-negative integer per molecule")
     coords = sum(int(k) * (3 * p.n_atoms) for p, k in zip(mmff_params_list, conf_counts))
-    workspace = (2 * LBFGS_M * coords if use_lbfgs else
+    workspace = (2 * lbfgs_m * coords if use_lbfgs else
                  sum(int(k) * (3 * p.n_atoms) ** 2 for p, k in zip(mmff_params_list, conf_counts)))
     if max(3 * coords, workspace) > np.iinfo(np.int32).max:
         raise ValueError("MMFF batch exceeds Metal workspace indexing limits. Reduce batch size or use L-BFGS.")
@@ -272,12 +276,13 @@ def _get_mmff_kernel_tg(grad_mode: int = GRAD_GATHER):
     return _mmff_kernel_tg[grad_mode]
 
 
-def _get_mmff_kernel_lbfgs_tg(grad_mode: int = GRAD_GATHER):
-    if grad_mode not in _mmff_kernel_lbfgs_tg:
+def _get_mmff_kernel_lbfgs_tg(grad_mode: int = GRAD_GATHER, lbfgs_m: int = LBFGS_M):
+    key = (grad_mode, lbfgs_m)
+    if key not in _mmff_kernel_lbfgs_tg:
         tg_header = (_kernel_defines(grad_mode) + _MSL_HEADER
-                     + f"\nconstant int TG_SIZE_VAL = {TG_SIZE};\nconstant int LBFGS_M_VAL = {LBFGS_M};\n")
-        _mmff_kernel_lbfgs_tg[grad_mode] = mx.fast.metal_kernel(
-            name=f"mmff_lbfgs_tg_g{int(grad_mode)}",
+                     + f"\nconstant int TG_SIZE_VAL = {TG_SIZE};\nconstant int LBFGS_M_VAL = {lbfgs_m};\n")
+        _mmff_kernel_lbfgs_tg[key] = mx.fast.metal_kernel(
+            name=f"mmff_lbfgs_tg_g{int(grad_mode)}_m{lbfgs_m}",
             input_names=[
                 "pos", "atom_starts", "lbfgs_starts", "config",
                 "all_term_starts",
@@ -297,7 +302,7 @@ def _get_mmff_kernel_lbfgs_tg(grad_mode: int = GRAD_GATHER):
             header=tg_header,
             source=_MSL_SOURCE_LBFGS_TG,
         )
-    return _mmff_kernel_lbfgs_tg[grad_mode]
+    return _mmff_kernel_lbfgs_tg[key]
 
 
 def mmff_minimize_nk(
@@ -309,7 +314,9 @@ def mmff_minimize_nk(
     grad_tol: float = 1e-4,
     use_lbfgs: bool = False,
     parallel_grad: bool = True,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    max_force_tol: float | None = None,
+    return_gradients: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run MMFF94 optimization entirely on GPU — zero CPU round-trips.
 
     Parameters
@@ -337,23 +344,42 @@ def mmff_minimize_nk(
         factors strided over lanes, then one lane per atom summing its terms
         through a CSR index in the serial order) -- deterministic and
         bit-identical to False, where thread 0 computes it serially.
+    grad_tol : float
+        Relative, scaled gradient criterion used when max_force_tol is None.
+    max_force_tol : float or None
+        If specified, use the maximum absolute Cartesian component of the
+        unscaled gradient in kcal/mol/Å instead of the relative criterion.
+        Float32 rounding may prevent reaching very small tolerances.
+        In this mode L-BFGS keeps 12 curvature pairs instead of 8.
+    return_gradients : bool
+        Append the unscaled gradient, flat in the same order as out_pos.
+        Nonfinite results restored to their inputs have NaN gradients.
 
     Returns
     -------
-    out_pos, energies, converged
-        In full BFGS, convergence requires the gradient to meet ``grad_tol``.
+    out_pos, energies, converged[, gradients]
+        Convergence requires the active gradient criterion to be met.
         A line search that stalls returns the last accepted geometry and a
         false convergence flag.
     """
     if isinstance(max_iters, bool) or not isinstance(max_iters, Integral) or max_iters < 0:
         raise ValueError("max_iters must be a non-negative integer")
-    packed = _pack_mmff_for_nk(mmff_params_list, conf_counts, use_lbfgs=use_lbfgs)
+    if max_force_tol is not None and not (
+        np.isfinite(max_force_tol) and np.finfo(np.float32).tiny <= max_force_tol <= np.finfo(np.float32).max
+    ):
+        raise ValueError("max_force_tol must be a positive, finite float32 value")
+    lbfgs_m = LBFGS_FORCE_M if max_force_tol is not None else LBFGS_M
+    packed = _pack_mmff_for_nk(mmff_params_list, conf_counts, use_lbfgs=use_lbfgs, lbfgs_m=lbfgs_m)
     positions_3d = np.asarray(positions_3d, dtype=np.float32).reshape(-1)
     if positions_3d.size != packed["total_pos_size"] or not np.isfinite(positions_3d).all():
         raise ValueError("positions_3d must have one finite XYZ row per atom of each conformer")
     if not packed["C"]:
-        return positions_3d, np.empty(0, dtype=np.float32), np.empty(0, dtype=bool)
-    packed['config'] = mx.array(np.array([packed['C'], max_iters, grad_tol], dtype=np.float32))
+        empty = positions_3d, np.empty(0, dtype=np.float32), np.empty(0, dtype=bool)
+        return (*empty, np.empty(0, dtype=np.float32)) if return_gradients else empty
+    packed['config'] = mx.array(
+        [packed['C'], max_iters, grad_tol, max_force_tol or 0.0, float(return_gradients)],
+        dtype=mx.float32,
+    )
     grad_mode = GRAD_GATHER if parallel_grad else GRAD_SERIAL
 
     C = packed['C']
@@ -375,10 +401,10 @@ def mmff_minimize_nk(
         # L-BFGS: replace dense Hessian with history vectors
         n_terms_c = np.diff(np.array(packed['atom_starts'])).astype(np.int64) * 3
         lbfgs_starts = np.zeros(C + 1, dtype=np.int32)
-        np.cumsum(2 * LBFGS_M * n_terms_c, out=lbfgs_starts[1:])
+        np.cumsum(2 * lbfgs_m * n_terms_c, out=lbfgs_starts[1:])
         total_lbfgs = int(lbfgs_starts[-1])
 
-        kernel = _get_mmff_kernel_lbfgs_tg(grad_mode)
+        kernel = _get_mmff_kernel_lbfgs_tg(grad_mode, lbfgs_m)
         outputs = kernel(
             inputs=[
                 mx.array(positions_3d),
@@ -450,4 +476,9 @@ def mmff_minimize_nk(
         optimized[restore] = positions_3d[restore]
         energies[bad] = np.nan
         converged[bad] = False
+    if return_gradients:
+        gradients = np.array(outputs[3])
+        if bad.any():
+            gradients[restore] = np.nan
+        return optimized, energies, converged, gradients
     return optimized, energies, converged
