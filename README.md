@@ -332,4 +332,4 @@ research and refactoring aide.
 
 ### Experimental GNINA inference
 
-[Score prepared 3D grids with the CrossDock 2018 v1.3 CNN on MLX](docs/gnina.md).
+[Score pretyped poses with the GNINA 1.3 CrossDock and distilled fast CNNs on MLX](docs/gnina.md).

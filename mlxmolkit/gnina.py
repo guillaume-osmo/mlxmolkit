@@ -115,8 +115,8 @@ class CrossDock2018:
             self.weights["unit1_conv.weight"], [(0, 0)] * 4 + [(0, 4)]
         )
 
-    def __call__(self, grids: mx.array, *, metal: bool = True) -> Prediction:
-        """Score float32 GNINA grids in Torch order (N, 28, 48, 48, 48)."""
+    def features(self, grids: mx.array, *, metal: bool = True) -> mx.array:
+        """Return the frozen CNN activations in training order (N, 128, 6, 6, 6)."""
         if grids.shape[1:] != (28, 48, 48, 48) or not grids.shape[0]:
             raise ValueError("Expected a nonempty (N, 28, 48, 48, 48) grid batch")
         if grids.dtype != mx.float32:
@@ -136,10 +136,20 @@ class CrossDock2018:
             bias = w[name + ".bias"]
             x = _activate(x, bias) if metal else mx.maximum(x + bias, 0)
 
-        # The trained linear heads flatten channels first.
-        features = x.transpose(0, 4, 1, 2, 3).reshape(grids.shape[0], -1)
+        return x.transpose(0, 4, 1, 2, 3)
+
+    def predict_features(self, activations: mx.array) -> Prediction:
+        """Apply the trained heads to channel-first activations."""
+        if activations.shape[1:] != (128, 6, 6, 6):
+            raise ValueError("Expected (N, 128, 6, 6, 6) activations")
+        w = self.weights
+        features = activations.reshape(activations.shape[0], -1)
         logits = features @ w["pose_output.weight"].T + w["pose_output.bias"]
         affinity = features @ w["affinity_output.weight"].T + w["affinity_output.bias"]
         return Prediction(
             logits - mx.logsumexp(logits, axis=1, keepdims=True), affinity[:, 0]
         )
+
+    def __call__(self, grids: mx.array, *, metal: bool = True) -> Prediction:
+        """Score float32 GNINA grids in Torch order (N, 28, 48, 48, 48)."""
+        return self.predict_features(self.features(grids, metal=metal))

@@ -23,17 +23,24 @@ def test_invalid_weights(tmp_path):
         CrossDock2018(path)
 
 
-@pytest.mark.skipif(
-    not os.getenv("GNINA_PT"), reason="Set GNINA_PT for upstream parity"
+@pytest.mark.parametrize(
+    ("env", "variant"), [("GNINA_PT", "crossdock"), ("GNINA_FAST_PT", "fast")]
 )
-def test_upstream(tmp_path):
+def test_upstream(tmp_path, env, variant):
+    if not os.getenv(env):
+        pytest.skip(f"Set {env} for upstream parity")
+
     import mlx.core as mx
     import torch
 
     from mlxmolkit.gnina import CrossDock2018
 
     path = tmp_path / "weights.npz"
-    reference = convert(os.environ["GNINA_PT"], path)
+    other = "crossdock" if variant == "fast" else "fast"
+    with pytest.raises(ValueError, match="does not match"):
+        convert(os.environ[env], path, variant=other)
+    assert not path.exists()
+    reference = convert(os.environ[env], path, variant=variant)
     model = CrossDock2018(path)
     with pytest.raises(ValueError, match="grid batch"):
         model(mx.zeros((1, 27, 48, 48, 48)))

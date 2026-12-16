@@ -1,26 +1,41 @@
 # GNINA CrossDock CNN on MLX
 
-This experimental port evaluates **one** upstream network, crossdock_default2018_1.3.
-It takes prepared GNINA density grids. It does not read structures, assign atom
-types, generate grids, search poses or reproduce GNINA's default ensemble.
+This experimental port supports two GNINA 1.3 checkpoints with the same
+architecture and input channels. Choose one for each inference run.
+Use precomputed grids or build them on CPU from pretyped GNINA records.
+Raw PDB/SDF atom typing, pose generation, docking search and GNINA's full
+default ensemble remain outside this port.
 Weights are downloaded separately. See the [upstream repository](https://github.com/gnina/gnina/tree/b2f76126541660cbf8ff7730fe47638049659574) for terms.
 
-From the repository root, with PyTorch installed for conversion and verification:
+## CrossDock and distilled fast weights
+
+GNINA's [`--cnn fast` selector](https://github.com/gnina/gnina/blob/b2f76126541660cbf8ff7730fe47638049659574/gninasrc/lib/cnn_torch_scorer.cpp)
+uses `all_default_to_default_1.3_1.pt`. This is a student distilled from the
+Default2018 ensemble. Both variants run the same amount of computation in
+MLX. The name `fast` refers to the upstream alternative to ensemble scoring.
+
+From the repository root, with PyTorch installed for conversion and verification,
+run the commands for the checkpoint of interest or both for the full comparison.
 
 ```sh
-curl -fL https://raw.githubusercontent.com/gnina/gnina/b2f76126541660cbf8ff7730fe47638049659574/gninasrc/lib/models/crossdock_default2018_1.3.pt -o crossdock.pt
-python tools/convert_gnina.py crossdock.pt crossdock.npz
-GNINA_PT=crossdock.pt python -m pytest tests/test_gnina.py
+models=https://raw.githubusercontent.com/gnina/gnina/b2f76126541660cbf8ff7730fe47638049659574/gninasrc/lib/models
+curl -fL "$models/crossdock_default2018_1.3.pt" -o crossdock.pt
+python tools/convert_gnina.py crossdock.pt crossdock.npz --variant crossdock
+curl -fL "$models/all_default_to_default_1.3_1.pt" -o fast.pt
+python tools/convert_gnina.py fast.pt fast.npz --variant fast
+GNINA_PT=crossdock.pt GNINA_FAST_PT=fast.pt python -m pytest tests/test_gnina.py
 ```
 
-The converter verifies the pinned SHA-256 before loading TorchScript. After
-conversion only MLX is needed for the forward pass.
+The converter verifies the pinned SHA-256 before loading TorchScript.
+Omitting `--variant` accepts either pinned checkpoint. The reference tests run
+for whichever checkpoint environment variables are set. After conversion only
+MLX is needed for the forward pass.
 
 ```python
 import mlx.core as mx
 from mlxmolkit.gnina import CrossDock2018
 
-model = CrossDock2018("crossdock.npz")
+model = CrossDock2018("crossdock.npz")  # or CrossDock2018("fast.npz")
 grids = mx.load("grids.npy")
 result = model(grids)
 print(result.cnn_score, result.affinity)
@@ -34,7 +49,19 @@ CNN score is the exponentiated positive-class log probability.
 
 The reference test compares zero, dense random and sparse synthetic grids
 against the upstream CPU TorchScript model. These check implementation
-agreement only. Real complex benchmarks and end-to-end docking remain untested.
+agreement only. For measured results on real precomputed poses, see the
+[CrossDocked pilot](gnina-pilot.md). End-to-end docking remains untested.
+
+For pretyped inputs, use the GNINA 1.3 channel maps and the default ligand
+centroid with no random rotation. The grid builder accepts paths or bytes.
+
+```python
+import mlx.core as mx
+from mlxmolkit.gnina_grid import gnina_grid
+
+grid = gnina_grid("receptor.gninatypes", "ligand.gninatypes")
+result = model(mx.array(grid[None]))
+```
 
 ## Uni-Mol follow-up
 
@@ -42,7 +69,7 @@ agreement only. Real complex benchmarks and end-to-end docking remain untested.
 predicts poses. A ligand-only student would assign identical predictions
 to different poses of the same molecule in different pockets. Distillation
 would therefore require different inputs and validation from ligand-only
-property prediction. No student or Uni-Mol weights are included here.
+property prediction. No new student or Uni-Mol weights are included here.
 
 ## Metal pooling
 
