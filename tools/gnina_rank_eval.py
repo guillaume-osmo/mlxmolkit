@@ -1,4 +1,4 @@
-"""Compare two Runs N' Poses evaluations with a single changed pose head.
+"""Compare two Runs N' Poses evaluations with a single changed checkpoint.
 
 Pass --pilot and --ranker to score a frozen checkpoint in a new directory.
 Otherwise compare existing directories without running inference or writing files.
@@ -19,7 +19,7 @@ from tools.gnina_novelty import audit
 BASELINES = ("fast", "crossdock", "blend")
 
 
-def score(original, rerun, pilot, ranker, workers):
+def score(original, rerun, pilot, ranker, workers, *, measure_affinity_drift=False):
     """Give the existing evaluator a private candidate slot and frozen metadata."""
     inputs = {
         name: original / name
@@ -46,7 +46,13 @@ def score(original, rerun, pilot, ranker, workers):
         k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in weights.items()
     }
     (rerun / "weights_sha256.json").write_text(json.dumps(digests, indent=2) + "\n")
-    rows = run(rerun, rerun, select_external(rerun, pilot), workers)
+    rows = run(
+        rerun,
+        rerun,
+        select_external(rerun, pilot),
+        workers,
+        measure_affinity_drift=measure_affinity_drift,
+    )
     (rerun / "report.json").write_text(
         json.dumps(report(rows), indent=2, allow_nan=False) + "\n"
     )
@@ -172,6 +178,17 @@ def compare(original, rerun):
                     f"{method:7} {scope:6} {n:4} | {fast:.2%} / {ranker:.2%} "
                     f"[{100 * lo:+.2f}, {100 * hi:+.2f}]"
                 )
+    for method in METHODS:
+        broad = after[method]["broad"]
+        if "affinity_drift" in broad:
+            drift = broad["affinity_drift"]
+            r = drift["pearson_r"]
+            correlation = "n/a" if r is None else f"{r:.5f}"
+            lines.append(
+                f"{method:7} affinity drift vs fast ({broad['poses']} poses) | "
+                f"MAE {drift['mae']:.5f} | RMSE {drift['rmse']:.5f} | "
+                f"max abs {drift['max_abs']:.5f} | Pearson r {correlation}"
+            )
     return "\n".join(lines)
 
 
@@ -182,11 +199,26 @@ def main():
     parser.add_argument("--pilot", type=Path)
     parser.add_argument("--ranker", type=Path)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--measure-affinity-drift",
+        action="store_true",
+        help="Measure changes from fast when fine-tuning the shared CNN. "
+        "The default requires identical affinity outputs.",
+    )
     args = parser.parse_args()
     if bool(args.pilot) != bool(args.ranker):
         parser.error("provide --pilot and --ranker together")
+    if args.measure_affinity_drift and not args.ranker:
+        parser.error("--measure-affinity-drift requires a new --ranker run")
     if args.ranker:
-        score(args.original, args.rerun, args.pilot, args.ranker, args.workers)
+        score(
+            args.original,
+            args.rerun,
+            args.pilot,
+            args.ranker,
+            args.workers,
+            measure_affinity_drift=args.measure_affinity_drift,
+        )
     print(compare(args.original, args.rerun))
 
 

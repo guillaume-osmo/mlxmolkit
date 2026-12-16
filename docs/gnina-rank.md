@@ -5,6 +5,9 @@ tied fast on the primary GNINA panel and gained two correct first choices
 on strict Vina. All paired Top-1 intervals include zero. The ranker is
 an opt-in experiment.
 
+See [fine-tuning the last convolution](gnina-conv.md) for a follow-up
+using an expanded training set and hard negative poses.
+
 ## External results
 
 We reused the [Runs N' Poses evaluation](gnina-external.md), including

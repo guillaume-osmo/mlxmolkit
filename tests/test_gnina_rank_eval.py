@@ -2,9 +2,11 @@
 
 import json
 
+import numpy as np
 import pytest
 
 from tools import gnina_rank_eval as rank
+from tools.gnina_external import _affinity, _affinity_drift
 
 
 def _write(root, name, data):
@@ -94,7 +96,26 @@ def test_reject_drift_before_aggregation(tmp_path, change):
         rank.compare(tmp_path, rerun)
 
 
-def test_private_checkpoint_slot(tmp_path, monkeypatch):
+def test_affinity_drift_requires_opt_in():
+    fast = np.arange(5, dtype=np.float32)
+    assert _affinity(fast, fast.copy()) is None
+    with pytest.raises(AssertionError):
+        _affinity(fast, fast + 1e-6)
+    row = {"affinity": _affinity(fast, fast * 2, measure_affinity_drift=True)}
+    assert _affinity_drift([row]) == pytest.approx(
+        {"mae": 2, "rmse": 6**0.5, "max_abs": 4, "pearson_r": 1}
+    )
+    with pytest.raises(ValueError, match="Missing affinity"):
+        _affinity_drift([row, {}])
+    row["affinity"]["candidate"] = [1] * 5
+    assert _affinity_drift([row])["pearson_r"] is None
+    row["affinity"]["candidate"][1] = np.nan
+    with pytest.raises(ValueError, match="finite affinities"):
+        _affinity_drift([row])
+
+
+@pytest.mark.parametrize("measure", [False, True])
+def test_private_checkpoint_slot(tmp_path, monkeypatch, measure):
     pytest.importorskip("sklearn")
     original, pilot, rerun = (tmp_path / key for key in ("original", "pilot", "rerun"))
     original.mkdir()
@@ -113,13 +134,22 @@ def test_private_checkpoint_slot(tmp_path, monkeypatch):
         (original / f"{key}.tar.gz").touch()
     _reports(original, _rows())
 
-    def fake_run(root, weights, selected, workers):
+    def fake_run(root, weights, selected, workers, *, measure_affinity_drift):
         assert root == weights == rerun
         assert (weights / "candidate.npz").read_text() == "ranker"
         assert (root / "ccd.json").samefile(original / "ccd.json")
         assert selected == {"a", "b"} and workers == 2
-        _write(root, "scores.json", _rows(True))
-        return _rows(True)
+        assert measure_affinity_drift is measure
+        rows = _rows(True)
+        if measure:
+            for row in rows:
+                fast = np.arange(5)
+                offset = 1 if row["method"] == "gnina" else 2
+                row["affinity"] = _affinity(
+                    fast, fast + offset, measure_affinity_drift=True
+                )
+        _write(root, "scores.json", rows)
+        return rows
 
     def fake_audit(root, source):
         assert source == pilot
@@ -129,8 +159,18 @@ def test_private_checkpoint_slot(tmp_path, monkeypatch):
     monkeypatch.setattr(rank, "select_external", lambda *_: {"a", "b"})
     monkeypatch.setattr(rank, "run", fake_run)
     monkeypatch.setattr(rank, "audit", fake_audit)
-    rank.score(original, rerun, pilot, pilot / "ranker.npz", 2)
-    assert "+100.00" in rank.compare(original, rerun)
+    rank.score(
+        original, rerun, pilot, pilot / "ranker.npz", 2, measure_affinity_drift=measure
+    )
+    table = rank.compare(original, rerun)
+    assert "+100.00" in table
+    if measure:
+        assert table.count("affinity drift vs fast (10 poses)") == 2
+        report = json.loads((rerun / "report.json").read_text())
+        assert report["gnina"]["strict"]["affinity_drift"]["mae"] == 1
+        assert report["vina"]["broad"]["affinity_drift"]["mae"] == 2
+    else:
+        assert "affinity drift" not in table
     with pytest.raises(FileExistsError):
         rank.score(original, original, pilot, pilot / "ranker.npz", 2)
     assert (pilot / "candidate.npz").read_text() == "candidate"

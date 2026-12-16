@@ -160,7 +160,37 @@ def _typed(cif):
         return str(exc)
 
 
-def run(root, pilot, selected, workers=4):
+def _affinity(fast, candidate, *, measure_affinity_drift=False):
+    """Preserve exact equality for pose-only heads. Save pairs for shared CNNs."""
+    if not measure_affinity_drift:
+        np.testing.assert_array_equal(fast, candidate)
+        return None
+    return {"fast": fast.tolist(), "candidate": candidate.tolist()}
+
+
+def _affinity_drift(records):
+    """Agreement with fast over all poses, independent of pose selection."""
+    if not all("affinity" in row for row in records):
+        raise ValueError("Missing affinity predictions")
+    values = np.asarray(
+        [[r["affinity"][k] for r in records] for k in ("fast", "candidate")],
+        dtype=float,
+    )
+    if values.shape != (2, len(records), 5) or not np.isfinite(values).all():
+        raise ValueError("Expected five finite affinities per system and scorer")
+    fast, candidate = values.reshape(2, -1)
+    diff = candidate - fast
+    return {
+        "mae": float(np.abs(diff).mean()),
+        "rmse": float(np.sqrt(np.mean(diff**2))),
+        "max_abs": float(np.abs(diff).max()),
+        "pearson_r": float(np.corrcoef(fast, candidate)[0, 1])
+        if np.ptp(fast) and np.ptp(candidate)
+        else None,
+    }
+
+
+def run(root, pilot, selected, workers=4, *, measure_affinity_drift=False):
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
 
@@ -210,9 +240,10 @@ def run(root, pilot, selected, workers=4):
             x = mx.array(grids)
             predictions = {k: m(x) for k, m in models.items()}
             mx.eval(list(predictions.values()))
-            np.testing.assert_array_equal(
+            affinity = _affinity(
                 np.asarray(predictions["fast"].affinity),
                 np.asarray(predictions["candidate"].affinity),
+                measure_affinity_drift=measure_affinity_drift,
             )
             scores = {
                 k: np.asarray(v.cnn_score).tolist() for k, v in predictions.items()
@@ -230,6 +261,8 @@ def run(root, pilot, selected, workers=4):
                     "scores": scores,
                 }
             )
+            if affinity is not None:
+                results[-1]["affinity"] = affinity
             if len(results) % 25 == 0:
                 print(len(results), method, key, flush=True)
     (root / "scores.json").write_text(json.dumps(results, allow_nan=False) + "\n")
@@ -292,7 +325,7 @@ def summarize(records):
             else None,
         }
     delta = top["candidate"] - top["fast"]
-    return {
+    result = {
         "systems": n,
         "systems_sha256": hashlib.sha256("\n".join(systems).encode()).hexdigest(),
         "clusters": groups,
@@ -308,6 +341,9 @@ def summarize(records):
         "delta_top1": estimate(delta),
         "delta_logloss": estimate(losses["candidate"] - losses["fast"]),
     }
+    if any("affinity" in row for row in records):
+        result["affinity_drift"] = _affinity_drift(records)
+    return result
 
 
 def report(results):
