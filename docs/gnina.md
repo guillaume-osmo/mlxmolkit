@@ -61,6 +61,8 @@ The [joint training comparison](gnina-joint.md) evaluates both components
 together against fast and each earlier checkpoint on the same systems.
 The [training diversity study](gnina-diverse.md) expands coverage to 320
 Pfam families and 2,163 ligand scaffolds and tests docked-only training.
+The [DecoyDB study](gnina-decoy.md) compares hard-negative training and
+probability calibration against a calibration-only control on fast.
 
 For pretyped inputs, use the GNINA 1.3 channel maps and the default ligand
 centroid with no random rotation. The grid builder accepts paths or bytes.

@@ -84,24 +84,10 @@ def scaffold(smiles):
     return MurckoScaffoldSmiles(mol=largest, includeChirality=False)
 
 
-def audit(root, pilot):
-    records = json.loads((root / "scores.json").read_text())
-    prior, codes = _pilot_ids(pilot)
-    ccd = _fetch(
-        root / "ccd.json",
-        codes,
-        "ligand",
-        "rcsb_chem_comp_descriptor{SMILES_stereo SMILES}",
-    )
-    ccd.setdefault("MLR", {"SMILES": _MLR})
+def novel_systems(root, prior, codes, strict, ccd, meta):
+    """Resolve the novel cohort using supplied metadata without network calls."""
+    ccd = {"MLR": {"SMILES": _MLR}, **ccd}
     previous = {scaffold(ccd[code]["SMILES"]) for code in codes}
-    strict = {row["system"] for row in records if row["strict"]}
-    meta = _fetch(
-        root / "seqmeta.json",
-        prior | {k[:4].upper() for k in strict},
-        "protein",
-        "polymer_entities{rcsb_polymer_entity_container_identifiers{asym_ids} rcsb_polymer_entity_group_membership {aggregation_method group_id}}",
-    )
     seq = set()
     for pdb in prior:
         seq.update(_clusters(meta[pdb]["polymer_entities"], require_all=False))
@@ -116,6 +102,26 @@ def audit(root, pilot):
         sc = scaffold(smiles[system])
         if sc and sc not in previous:
             novel.add(system)
+    return novel, overlap
+
+
+def audit(root, pilot):
+    records = json.loads((root / "scores.json").read_text())
+    prior, codes = _pilot_ids(pilot)
+    ccd = _fetch(
+        root / "ccd.json",
+        codes,
+        "ligand",
+        "rcsb_chem_comp_descriptor{SMILES_stereo SMILES}",
+    )
+    strict = {row["system"] for row in records if row["strict"]}
+    meta = _fetch(
+        root / "seqmeta.json",
+        prior | {k[:4].upper() for k in strict},
+        "protein",
+        "polymer_entities{rcsb_polymer_entity_container_identifiers{asym_ids} rcsb_polymer_entity_group_membership {aggregation_method group_id}}",
+    )
+    novel, overlap = novel_systems(root, prior, codes, strict, ccd, meta)
     print(
         len(strict),
         "strict systems;",
