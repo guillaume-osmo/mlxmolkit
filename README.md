@@ -329,3 +329,7 @@ runs from a plain install.
 Portions of the PM6_D / SCF / TETCI development were assisted by Claude
 (Anthropic). All commits are authored by the maintainer; Claude was used as a
 research and refactoring aide.
+
+### Experimental GNINA inference
+
+[Score prepared 3D grids with the CrossDock 2018 v1.3 CNN on MLX](docs/gnina.md).

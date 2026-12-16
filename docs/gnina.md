@@ -1,0 +1,45 @@
+# GNINA CrossDock CNN on MLX
+
+This experimental port evaluates **one** upstream network, crossdock_default2018_1.3.
+It takes prepared GNINA density grids. It does not read structures, assign atom
+types, generate grids, search poses or reproduce GNINA's default ensemble.
+Weights are downloaded separately. See the [upstream repository](https://github.com/gnina/gnina/tree/b2f76126541660cbf8ff7730fe47638049659574) for terms.
+
+From the repository root, with PyTorch installed for conversion and verification:
+
+```sh
+curl -fL https://raw.githubusercontent.com/gnina/gnina/b2f76126541660cbf8ff7730fe47638049659574/gninasrc/lib/models/crossdock_default2018_1.3.pt -o crossdock.pt
+python tools/convert_gnina.py crossdock.pt crossdock.npz
+GNINA_PT=crossdock.pt python -m pytest tests/test_gnina.py
+```
+
+The converter verifies the pinned SHA-256 before loading TorchScript. After
+conversion only MLX is needed for the forward pass.
+
+```python
+import mlx.core as mx
+from mlxmolkit.gnina import CrossDock2018
+
+model = CrossDock2018("crossdock.npz")
+grids = mx.load("grids.npy")
+result = model(grids)
+print(result.cnn_score, result.affinity)
+```
+
+Use float32 tensors in (batch, 28, 48, 48, 48) order, 0.5 Å spacing,
+23.5 Å extent. Match the 14 receptor and 14 ligand channels in the
+checkpoint's embedded metadata (inspect with `unzip -p crossdock.pt '*/extra/metadata'`).
+The two log probabilities and raw affinity are returned per example.
+CNN score is the exponentiated positive-class log probability.
+
+The reference test compares zero, dense random and sparse synthetic grids
+against the upstream CPU TorchScript model. These check implementation
+agreement only. Real complex benchmarks and end-to-end docking remain untested.
+
+## Uni-Mol follow-up
+
+[Uni-Mol Docking V2](https://github.com/deepmodeling/Uni-Mol/tree/90f52c41299a1a582da0f9765e9f87aa21faa16a/unimol_docking_v2)
+predicts poses. A ligand-only student would assign identical predictions
+to different poses of the same molecule in different pockets. Distillation
+would therefore require different inputs and validation from ligand-only
+property prediction. No student or Uni-Mol weights are included here.
