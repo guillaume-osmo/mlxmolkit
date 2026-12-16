@@ -99,5 +99,7 @@ Top-1 difference was +1.90 percentage points, with a paired 95% percentile
 bootstrap interval of −0.29 to +5.71 points across 5,000 pocket resamples.
 The ranking improvement is inconclusive. On 32 evenly spaced test poses the
 exported model agreed with the explicit correction within 1.44e-6 in logit
-difference and gave identical affinity outputs to fast. Keep the candidate
-experimental pending a separate benchmark with audited training overlap.
+difference and gave identical affinity outputs to fast. The
+[independent Runs N' Poses evaluation](gnina-external.md) also found lower
+log loss, while the Top-1 gain did not carry over. Keep the candidate
+experimental.

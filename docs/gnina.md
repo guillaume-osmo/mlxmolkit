@@ -50,7 +50,10 @@ CNN score is the exponentiated positive-class log probability.
 The reference test compares zero, dense random and sparse synthetic grids
 against the upstream CPU TorchScript model. These check implementation
 agreement only. For measured results on real precomputed poses, see the
-[CrossDocked pilot](gnina-pilot.md). End-to-end docking remains untested.
+[CrossDocked pilot](gnina-pilot.md) and the
+[independent Runs N' Poses evaluation](gnina-external.md). The latter
+includes a benchmark-only atom preparation script. End-to-end docking
+remains untested.
 
 For pretyped inputs, use the GNINA 1.3 channel maps and the default ligand
 centroid with no random rotation. The grid builder accepts paths or bytes.
