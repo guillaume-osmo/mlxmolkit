@@ -45,6 +45,21 @@ def matched_rows(original, diverse, raw, calibrated, pilot=None, control=None):
     roots = {"fast": original, "diverse": diverse, "raw": raw, "calibrated": calibrated}
     if control is not None:
         roots["fast_calibrated"] = control
+    return [row for row, _, _ in matched_panels(roots, pilot)]
+
+
+def paired_fields(result):
+    """Flatten counts and paired cluster intervals for the comparison CSVs."""
+    fields = {k: result[k] for k in ("changed_pick", "wins", "losses")}
+    for key in ("delta_top1", "delta_logloss"):
+        fields[key] = result[key]["mean"]
+        fields[f"{key}_ci95_low"], fields[f"{key}_ci95_high"] = result[key]["ci95"]
+    return fields
+
+
+def matched_panels(roots, pilot):
+    """Yield each aggregate with the exact system keys and validated score tables."""
+    original = roots["fast"]
     for key, root in roots.items():
         if key != "fast":
             compare(original, root)
@@ -53,12 +68,13 @@ def matched_rows(original, diverse, raw, calibrated, pilot=None, control=None):
     for row in records.get("fast_calibrated", {}).values():
         if np.argmax(row["scores"]["fast"]) != np.argmax(row["scores"]["candidate"]):
             raise ValueError("Control calibration changed first choice")
+        if "affinity" not in row:
+            raise ValueError("Control evaluation requires --measure-affinity-drift")
         if row["affinity"]["fast"] != row["affinity"]["candidate"]:
             raise ValueError("Control calibration changed affinity")
     panels = {name: _panels(root) for name, root in roots.items()}
     baseline = records["fast"]
     novel = _novel(original, pilot, baseline.values())
-    rows = []
     for source in METHODS:
         broad = [k for k in baseline if k[0] == source]
         strict = [k for k in broad if baseline[k]["strict"]]
@@ -94,13 +110,8 @@ def matched_rows(original, diverse, raw, calibrated, pilot=None, control=None):
                     row[f"{name}_{key}"] = metrics[key]
                 probabilities = np.asarray([index[k]["scores"][scorer] for k in keys])
                 row[f"{name}_ece"] = ece(probabilities.ravel(), labels)
-            for key in ("changed_pick", "wins", "losses"):
-                row[key] = result[key]
-            for key in ("delta_top1", "delta_logloss"):
-                row[key] = result[key]["mean"]
-                row[f"{key}_ci95_low"], row[f"{key}_ci95_high"] = result[key]["ci95"]
-            rows.append(row)
-    return rows
+            row.update(paired_fields(result))
+            yield row, keys, records
 
 
 def main():

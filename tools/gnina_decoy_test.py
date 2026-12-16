@@ -45,9 +45,20 @@ def verify_export(pilot, root):
             raise ValueError(f"Digest mismatch for {name}")
     if _sha256(pilot / "fast.npz") != report["sha256"]["fast.npz"]:
         raise ValueError("Incorrect fast checkpoint")
+    verify_folds(root, report, root / "initial.npz", root / "train.npz")
+
+
+def verify_folds(root, report, initial, training, *, reference=None):
+    """Verify the radial residual and Platt transform against their inputs."""
     start, head, raw, cal, final = [
-        _load(root / (k + ".npz"))
-        for k in ("initial", "joint_head", "raw", "calibration", "tuned")
+        _load(p)
+        for p in (
+            initial,
+            root / "joint_head.npz",
+            root / "raw.npz",
+            root / "calibration.npz",
+            root / "tuned.npz",
+        )
     ]
     if not start.keys() == raw.keys() == final.keys() or not np.array_equal(
         head["pool"], radial_pool()[1:]
@@ -74,19 +85,29 @@ def verify_export(pilot, root):
         ):
             raise ValueError(f"Incorrect update to {k}")
     ids = cal["indices"]
-    with np.load(root / "train.npz", allow_pickle=False) as data:
+    if reference is not None:
+        with np.load(reference, allow_pickle=False) as panel:
+            if not np.array_equal(panel["indices"], ids) or not np.array_equal(
+                panel["labels"], cal["labels"]
+            ):
+                raise ValueError("Calibration reference mismatch")
+    with np.load(training, allow_pickle=False) as data:
         mask = data["role"] == "calibration"
         groups = data["group"][mask]
         labels = data["label"][mask]
+    unique = np.unique(groups)
     if (
-        ids.shape != (10 * report["calibration"]["groups"],)
+        not len(unique)
+        or len(unique) != report["calibration"]["groups"]
+        or not np.issubdtype(ids.dtype, np.integer)
+        or ids.shape != (10 * len(unique),)
         or ids.min() < 0
         or ids.max() >= len(labels)
         or not np.array_equal(labels[ids], cal["labels"])
     ):
         raise ValueError("Calibration label mismatch")
     panels = groups[ids].reshape(2, -1, 5)
-    if not np.all(panels == np.unique(groups)[None, :, None]):
+    if not np.all(panels == unique[None, :, None]):
         raise ValueError("Calibration panel mismatch")
     a, b = fit_platt(cal["logits"], cal["labels"])
     fit = report["calibration"]

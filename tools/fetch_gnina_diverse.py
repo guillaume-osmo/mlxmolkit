@@ -46,10 +46,18 @@ def _transfer(url, size, lo, hi):
                 if len(block) != hi - lo:
                     raise OSError("Incomplete coordinate range")
                 return block
-        except OSError:
+        except OSError as error:
             if attempt == 5:
                 raise
-            time.sleep(2**attempt)
+            delay = 2**attempt
+            # DecoyDB's resolver can exhaust its request quota within one run.
+            # Let every worker respect the server's reset window.
+            response = getattr(error, "response", None)
+            if response is not None and response.status_code == 429:
+                seconds = response.headers.get("Retry-After", "")
+                if seconds.isdecimal():
+                    delay = max(delay, int(seconds) + 1)
+            time.sleep(delay)
 
 
 def _get(parts, url, size, lo, hi):

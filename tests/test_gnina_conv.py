@@ -151,6 +151,34 @@ def test_selection_and_export_guard(tmp_path):
         verify_export(tmp_path, tmp_path)
 
 
+def check_dense_logits(x, model, mlx_logits, torch_logits):
+    """Check both float32 backends against an independent float64 projection."""
+    # On fully occupied random grids, the radial contributions can cancel
+    # almost completely. A relative tolerance on the remainder alone then
+    # depends on which float32 reduction happens to be the reference.
+    precise = {k: v.double() for k, v in model.items()}
+    features = (
+        torch.nn.functional.conv3d(
+            trunk(torch.tensor(x, dtype=torch.float64), precise),
+            precise["unit5_conv.weight"],
+            precise["unit5_conv.bias"],
+            padding=1,
+        )
+        .relu()
+        .flatten(1)
+    )
+    w, b = precise["pose_output.weight"], precise["pose_output.bias"]
+    terms = features * (w[1] - w[0])
+    reference = (terms.sum(1) + (b[1] - b[0])).numpy()
+    # Keep the original tolerance for well-conditioned scores. For cancellation
+    # allow one float32 epsilon of the absolute sum of the dot product terms.
+    magnitude = terms.abs().sum(1).numpy()
+    budget = 1e-5 + np.maximum(1e-6 * abs(reference), np.finfo("f").eps * magnitude)
+    for logits in (mlx_logits, torch_logits):
+        np.testing.assert_array_less(abs(logits - reference), budget)
+    np.testing.assert_array_less(abs(mlx_logits - torch_logits), budget)
+
+
 @pytest.mark.parametrize("real", [False, True], ids=["dense", "real"])
 def test_tuned_mlx_prediction(real):
     if not os.environ.get("GNINA_TUNED"):
@@ -182,8 +210,6 @@ def test_tuned_mlx_prediction(real):
     for a, b in zip(result, mlx_model(mx.array(x), metal=False), strict=True):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
     logits = np.asarray(result.log_probs)
-    # Match the upstream comparison for extreme dense-grid logits. Keep
-    # an absolute tolerance on ordinary receptor/ligand grids.
     rtol = 0 if real else 1e-6
     actual = logits[:, 1] - logits[:, 0]
     print(
@@ -192,7 +218,10 @@ def test_tuned_mlx_prediction(real):
         abs(np.asarray(result.affinity) - affinity.numpy()).max(),
         abs(np.asarray(result.cnn_score) - logit.sigmoid().numpy()).max(),
     )
-    np.testing.assert_allclose(actual, logit.numpy(), rtol=rtol, atol=1e-5)
+    if real:
+        np.testing.assert_allclose(actual, logit.numpy(), rtol=0, atol=1e-5)
+    else:
+        check_dense_logits(x, model, actual, logit.numpy())
     np.testing.assert_allclose(
         np.asarray(result.affinity), affinity.numpy(), rtol=rtol, atol=1e-5
     )
