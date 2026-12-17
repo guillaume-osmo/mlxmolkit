@@ -6,6 +6,10 @@
     int n_mols_cfg = (int)config[0];
     int max_iters = (int)config[1];
     float grad_tol = config[2];
+    float force_tol = config[3];
+    bool absolute_force = force_tol > 0.0f;
+    // In force mode the initial inverse Hessian carries the step scale.
+    float h0 = absolute_force ? 0.002f : 1.0f;
     int lbfgs_m = LBFGS_M_VAL;
 
     if ((int)mol_idx >= n_mols_cfg) return;
@@ -116,50 +120,34 @@
             OUT_E = tg_reduce_sum(tg_reduce, tid, tg_size); \
         }
 
-    // ---- Initial energy + gradient ----
-#if GRAD_MODE == 1
-    MMFF_PAR_GRADIENT();
-    {
-        grad_scale_l = scale_grad_parallel(my_grad, n_terms, GRAD_SCALE_INIT, tid, tg_size, tg_reduce);
-    }
-#else
-    float seq_e_init = 0.0f;
-    SEQ_COMPUTE_EG(seq_e_init);
-    if (tid == 0) {
-        float grad_scale = 1.0f;
-        scale_grad_serial(my_grad, n_terms, grad_scale, true);
-        tg_grad_scale_shared = grad_scale;
-    }
-#endif
-#if GRAD_MODE != 1
-    // Lane 0 scaled my_grad and set tg_grad_scale_shared; everyone reads both.
-    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    grad_scale_l = tg_grad_scale_shared;
-#endif
+    // Use the same tree sum for the initial energy and all line searches.
     float energy = 0.0f;
-    // Re-sum with the tree reduction the line search uses, discarding the serial
-    // sum above. The Armijo test differences this value against trial_e, so both
-    // sides must come from the same summation order. Measured in-kernel at
-    // identical geometries, a serial sum and a 32-way tree sum of the same energy
-    // disagree by up to 4.6e-5 kcal/mol (median 2.3e-5) over 12-74 atom
-    // molecules. That is an absolute energy, while the sufficient-decrease
-    // threshold |FUNCTOL * lam * slope| shrinks with every backtrack, so the
-    // comparison eventually resolves summation noise rather than real descent.
     PAR_COMPUTE_E(energy);
-
-    parallel_neg_copy(my_dir, my_grad, n_terms, tid, tg_size);
-
+    threadgroup bool tg_bend;
+    int first_iter = 0;
+    if (max_iters > 0) { MMFF_INITIAL_BEND(); }
+    MMFF_RAW_GRADIENT();
+    if (!absolute_force) {
+        grad_scale_l = GRAD_SCALE_INIT;
+        MMFF_SCALE_GRADIENT();
+    }
     float local_sum_sq = 0.0f;
-    for (int i = (int)tid; i < n_terms; i += (int)tg_size) local_sum_sq += my_pos[i] * my_pos[i];
+    for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
+        my_dir[i] = -h0 * my_grad[i];
+        local_sum_sq += my_pos[i] * my_pos[i];
+    }
     tg_reduce[tid] = local_sum_sq;
     float max_step = MAX_STEP_FACTOR * max(sqrt(tg_reduce_sum(tg_reduce, tid, tg_size)), (float)n_terms);
 
-    int status = 1;  // per lane: every lane takes the same decisions
+    int status = 1;
+    if (max_iters > 0 && mmff_converged(my_grad, my_pos, n_terms, energy, grad_scale_l,
+                                       grad_tol, force_tol, tg_reduce, tid, tg_size))
+        status = 0;
 
     int hist_count = 0, hist_idx = 0;
 
     // ---- Main L-BFGS loop ----
-    for (int iter = 0; iter < max_iters && status == 1; iter++) {
+    for (int iter = first_iter; iter < max_iters && status == 1; iter++) {
 
         // === LINE SEARCH (same as BFGS variant) ===
         parallel_copy(my_old_pos, my_pos, n_terms, tid, tg_size);
@@ -175,9 +163,7 @@
         }
 
         float slope = parallel_dot(my_dir, my_grad, n_terms, tid, tg_size, tg_reduce);
-        if (slope >= 0.0f) {
-            status = 0; break;
-        }
+        if (!isfinite(slope) || slope >= 0.0f) break;
 
         float local_test_max = 0.0f;
         for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
@@ -185,16 +171,18 @@
             if (tv > local_test_max) local_test_max = tv;
         }
         float red_max0 = tg_reduce_max_v(local_test_max, tg_reduce, tid, tg_size);
-        float lambda_min = MOVETOL / max(red_max0, 1e-30f);
+        float lambda_min = absolute_force ? 0.0f : MOVETOL / max(red_max0, 1e-30f);
 
         float lam = 1.0f, prev_lam = 1.0f, prev_e = old_energy;
-        bool ls_done = false;
-        for (int ls = 0; ls < MAX_LS_ITERS && !ls_done; ls++) {
-            if (lam < lambda_min) { parallel_copy(my_pos, my_old_pos, n_terms, tid, tg_size); ls_done = true; break; }
+        bool ls_done = false, trial_gradient_ready = false;
+        for (int ls = 0; ls < (absolute_force ? 32 : MAX_LS_ITERS) && !ls_done; ls++) {
+            if (lam < lambda_min) break;
             for (int i = (int)tid; i < n_terms; i += (int)tg_size) my_pos[i] = my_old_pos[i] + lam * my_dir[i];
             threadgroup_barrier(mem_flags::mem_device);
             float trial_e; PAR_COMPUTE_E(trial_e);
-            if (trial_e - old_energy <= FUNCTOL * lam * slope) { energy = trial_e; ls_done = true; }
+            bool accept = trial_e - old_energy <= FUNCTOL * lam * slope;
+            MMFF_CHECK_TRIAL(my_old_grad);
+            if (accept) { energy = trial_e; ls_done = true; }
             else {
                 float tmp_lam;
                 if (ls==0) tmp_lam = -slope/(2.0f*(trial_e-old_energy-slope));
@@ -206,55 +194,33 @@
                 tmp_lam=clamp(tmp_lam,0.1f*lam,0.5f*lam);prev_lam=lam;prev_e=trial_e;lam=tmp_lam;
             }
         }
-        if (!ls_done) parallel_copy(my_pos, my_old_pos, n_terms, tid, tg_size);
+        if (!ls_done) {
+            parallel_copy(my_pos, my_old_pos, n_terms, tid, tg_size);
+            // Singular starts can leave the inverse Hessian too small for
+            // a representable step. Retry from the last accepted geometry
+            // using steepest descent, within the original iteration budget.
+            if (absolute_force && hist_count > 0) {
+                hist_count = hist_idx = 0;
+                for (int i = (int)tid; i < n_terms; i += (int)tg_size)
+                    my_dir[i] = -h0 * my_grad[i];
+                continue;
+            }
+            break;
+        }
 
         // s_k = pos - old_pos
         for (int i = (int)tid; i < n_terms; i += (int)tg_size) my_old_pos[i] = my_pos[i] - my_old_pos[i];
 
-        // TOLX check
-        float local_tolx = 0.0f;
-        for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
-            float tv = abs(my_old_pos[i]) / max(abs(my_pos[i]), 1.0f);
-            if (tv > local_tolx) local_tolx = tv;
+        // Keep the gradient synchronized with the last accepted coordinates.
+        if (!trial_gradient_ready) {
+            parallel_copy(my_old_grad, my_grad, n_terms, tid, tg_size);
+            MMFF_RAW_GRADIENT();
         }
-        float red_max1 = tg_reduce_max_v(local_tolx, tg_reduce, tid, tg_size);
-        if (red_max1 < TOLX) { status = 0; break; }
-
-        // Save old grad, recompute energy+gradient
-        for (int i = (int)tid; i < n_terms; i += (int)tg_size) my_old_grad[i] = my_grad[i];
-        threadgroup_barrier(mem_flags::mem_device);
-        // Only the gradient is wanted here; the serial energy sum is discarded.
-        // `energy` already holds the line search's tree-reduced value at this
-        // same geometry (unchanged since, on every path — accept, lambda_min
-        // bail-out, or restore), and keeping it is what lets the next Armijo
-        // test compare like with like.
-#if GRAD_MODE == 1
-        MMFF_PAR_GRADIENT();
-        {
-            grad_scale_l = scale_grad_parallel(my_grad, n_terms, grad_scale_l, tid, tg_size, tg_reduce);
-        }
-#else
-        float seq_e = 0.0f;
-        SEQ_COMPUTE_EG(seq_e);
-        if (tid == 0) {
-            float grad_scale = tg_grad_scale_shared;
-            scale_grad_serial(my_grad, n_terms, grad_scale, false);
-            tg_grad_scale_shared = grad_scale;
-        }
-        // Lane 0 scaled my_grad and set tg_grad_scale_shared; everyone reads both.
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        grad_scale_l = tg_grad_scale_shared;
-#endif
-
-        // Grad convergence check
-        float local_grad_test = 0.0f;
-        for (int i = (int)tid; i < n_terms; i += (int)tg_size) {
-            float tv = abs(my_grad[i]) * max(abs(my_pos[i]), 1.0f);
-            if (tv > local_grad_test) local_grad_test = tv;
-        }
-        float red_max2 = tg_reduce_max_v(local_grad_test, tg_reduce, tid, tg_size);
-        if (red_max2 / max(energy * grad_scale_l, 1.0f) < grad_tol) {
-            status = 0; break;
+        if (!absolute_force) { MMFF_SCALE_GRADIENT(); }
+        if (mmff_converged(my_grad, my_pos, n_terms, energy, grad_scale_l,
+                           grad_tol, force_tol, tg_reduce, tid, tg_size)) {
+            status = 0;
+            break;
         }
 
         // ==== L-BFGS UPDATE (replaces dense Hessian) ====
@@ -288,6 +254,8 @@
             float yy = parallel_dot(&my_Y[nw*n_terms], &my_Y[nw*n_terms], n_terms, tid, tg_size, tg_reduce);
             float gamma = sy / max(yy, 1e-30f);
             for (int i = (int)tid; i < n_terms; i += (int)tg_size) my_q[i] *= gamma;
+        } else if (absolute_force) {
+            for (int i = (int)tid; i < n_terms; i += (int)tg_size) my_q[i] *= h0;
         }
         for (int j = 0; j < hist_count; j++) {
             int slot = (hist_idx - 1 - (hist_count - 1 - j)) % lbfgs_m;
@@ -299,6 +267,11 @@
         parallel_neg_copy(my_dir, my_q, n_terms, tid, tg_size);
     }
 
+    // In absolute mode my_grad already holds the raw gradient.
+    if (config[4] != 0.0f && !absolute_force) {
+        threadgroup_barrier(mem_flags::mem_device);
+        MMFF_RAW_GRADIENT();
+    }
     if (tid == 0) {
         out_energies[mol_idx] = energy;
         out_statuses[mol_idx] = status;

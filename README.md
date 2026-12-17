@@ -212,11 +212,36 @@ An attempt is accepted only if it passes RDKit's embedding checks
 after MMFF, which runs after RDKit's last check and can still invert a centre.
 Three checks are added that RDKit does not need: the configuration perceived
 from the 3D coordinates must be the specified one, no bond angle above 175°
-at an sp2/sp3 atom (MMFF cannot move an exactly linear angle), and no bond far
+at an sp2/sp3 atom, and no bond far
 outside its bounds-matrix window. Molecules short of k get new attempts from
 fresh random starts, in bounded rounds (`max_attempts`, default RDKit's
 10 × atoms per conformer; `max_rounds`). `return_failed=True` also returns the
 rejected attempts with their `fail_cause`, for debugging.
+
+To require a converged MMFF minimum, set a maximum absolute force component
+in kcal/mol/Å. The limit uses the unscaled float32 gradient at the returned
+coordinates. An independent double-precision evaluation can differ slightly.
+
+```python
+result = generate_conformers_nk(
+    ["CCO", "COc1ccccc1"], n_confs_per_mol=4,
+    variant="ETKDGv3", run_mmff=True, mmff_max_force=0.005, seed=42,
+)
+for mol in result.molecules:
+    print(mol.max_abs_force, mol.n_failed_by_cause, mol.mmff_error)
+```
+
+This option requires convergence through DG, fourth-dimension collapse, ETK
+when enabled, and MMFF. MMFF may repair intermediate bond lengths and bent
+centres that became nearly linear. All final geometry checks still apply.
+Failed attempts use the existing bounded MLX retries. Check the returned
+count against `mol.n_requested`. Missing MMFF parameters yield no conformers
+for that molecule and a reason in `mmff_error`.
+
+Omitting `mmff_max_force` keeps geometry-based acceptance and the scaled
+solver tolerance. With either policy, the low-level `mmff_minimize_nk` can
+return final unscaled gradients via `return_gradients=True`. Its corresponding
+absolute tolerance argument is `max_force_tol`.
 
 Use RDKit ≥ 2026.03.5 for conformer generation with stereospecified ring double bonds. Earlier releases give the cis
 1-4 pairs across a stereo double bond in a ring (humulene-type terpenes,
