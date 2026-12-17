@@ -354,3 +354,7 @@ runs from a plain install.
 Portions of the PM6_D / SCF / TETCI development were assisted by Claude
 (Anthropic). All commits are authored by the maintainer; Claude was used as a
 research and refactoring aide.
+
+### Experimental GNINA inference
+
+[Score pretyped poses with the GNINA 1.3 CrossDock and distilled fast CNNs on MLX](docs/gnina.md).
