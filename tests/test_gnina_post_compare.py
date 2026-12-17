@@ -1,5 +1,6 @@
 """Synthetic chronological panels. No structures, training or external data."""
 
+import csv
 import json
 import sys
 from collections import Counter
@@ -36,6 +37,66 @@ def test_frozen_temporal_panel():
         "msa_exact_core": 73,
         "msa_exact_construct": 23,
     }
+
+
+@pytest.mark.parametrize("mode", ["single", "msa"])
+def test_replay_published_outcomes(mode):
+    """Regenerate paired statistics without checkpoints or structure files."""
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    panel_rows = json.loads((docs / "gnina-post-panel.json").read_text())
+    manifest = [r for r in panel_rows if mode == "single" or r["msa_eligible"]]
+    records, clusters = bench.metadata(manifest)
+    complete = {g: {} for g in bench.ALL_GENERATORS}
+    with (docs / "gnina-post-outcomes.csv").open() as f:
+        for row in csv.DictReader(f):
+            if row["inputs"] != mode:
+                continue
+            p, g = row["pdb"], row["generator"]
+            assert p in records and p not in complete[g]
+            n = int(row["positive_poses"])
+            methods = ("native", "first", "iptm", *bench.MODELS, "oracle5")
+            hits = {k: int(row[k]) for k in methods}
+            whole = {k: int(row["whole_" + k]) for k in ("native", "ensemble")}
+            assert 0 <= n <= 5 and hits["oracle5"] == (n > 0)
+            assert set(hits.values()) | set(whole.values()) <= {0, 1}
+            assert (n > 0 or not any(hits.values())) and (n < 5 or all(hits.values()))
+            complete[g][p] = (hits, whole, n)
+    for g, data in complete.items():
+        assert set(records) - set(data) == ({"9SZO"} if g == "sf2" else set())
+    # Build the same independent subsets from the complete manifest.
+    cohorts = bench.subsets_for(records, clusters)
+    replay = {
+        k: bench.panel(v, complete, records, clusters) for k, v in cohorts.items()
+    }
+    keys = set()
+    with (docs / "gnina-post-results.csv").open() as f:
+        for row in csv.DictReader(f):
+            if row["inputs"] != mode:
+                continue
+            subset, g, method = row["scope"], row["generator"], row["ranking"]
+            assert (subset, g, method) not in keys
+            keys.add((subset, g, method))
+            s = replay[subset]
+            x = s["generators"][g][method]
+            assert [s[k] for k in ("systems", "proteins", "clusters")] == [
+                int(row[k]) for k in ("systems", "proteins", "groups")
+            ]
+            assert x["hits"] == int(row["hits"])
+            assert x["top1"] == pytest.approx(float(row["fraction"]), abs=1e-6)
+            assert x["macro_top1"] == pytest.approx(
+                float(row["protein_mean"]), abs=1e-6
+            )
+            if method != "native":
+                change = x["vs_native"]
+                assert (change["wins"], change["losses"]) == (
+                    int(row["wins"]),
+                    int(row["losses"]),
+                )
+                assert change["ci95"] == pytest.approx(
+                    [float(row["ci_low"]), float(row["ci_high"])], abs=1e-6
+                )
+                assert change["signflip_p"] == pytest.approx(float(row["p"]), abs=1e-6)
+    assert len(keys) == len(cohorts) * len(complete) * 8
 
 
 @pytest.fixture
@@ -173,6 +234,24 @@ def test_optional_three_arm_and_novelty(panel):
     for rows in (labels, scores):
         rows.extend([dict(r, generator="p2") for r in rows if r["generator"] == "ob0"])
     report = bench.compare(manifest, labels, scores, include_preview2=True)
+    extra = report["exploratory"]
+    # The synthetic preview arm duplicates OB0. Ties between generators
+    # select the SF2 winner, while the oracle can use every pose.
+    assert extra["systems"] == 6
+    assert extra["pool15"]["oracle"]["hits"] == 5
+    assert extra["pool15"]["fast"]["hits"] == 4
+    assert extra["pool15"]["ensemble"]["hits"] == 1
+    assert extra["sf2_and_gnina_vs_sf2_top2"]["hits"] == 4
+    assert extra["sf2_and_ob0_vs_sf2_top2"]["hits"] == 5
+    assert extra["one_per_generator_vs_sf2_top3"]["control_hits"] == 4
+
+    for row in labels:
+        row["rmsd"] = 1.0 if (row["generator"], row["pose"]) == ("p2", 5) else 3.0
+    # Every balanced pool includes each pose with probability 5/15.
+    tested = bench.compare(manifest, labels, scores, include_preview2=True)
+    balanced = tested["exploratory"]["balanced_five"]
+    assert balanced["oracle"]["mean_fraction"] == pytest.approx(1 / 3)
+    assert balanced["fast"]["mean_fraction"] == 0
     assert report["coverage"]["matched"] == 6
     assert report["matched"]["all"]["clusters"] == 2
     unseen = report["matched"]["unseen_pfam_scaffold"]

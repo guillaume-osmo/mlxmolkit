@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from tools.gnina_mix_compare import signflip
+from tools.gnina_post_pool import pool
 
 GENERATORS = ("ob0", "sf2")
 ALL_GENERATORS = (*GENERATORS, "p2")
@@ -235,6 +236,36 @@ def panel(subset, complete, records, clusters):
     return report
 
 
+def subsets_for(records, clusters):
+    """Use only the original membership flags and cluster sizes."""
+    example = next(iter(records.values()))
+    subsets = {"all": set(records)}
+    if "uniprot_match" in example:
+        unseen = {p for p, r in records.items() if not r["uniprot_match"]}
+        subsets["unseen_uniprot"] = unseen
+        if "scaffold_match" in example:
+            subsets["strict"] = {p for p in unseen if not records[p]["scaffold_match"]}
+            if "pfam_match" in example:
+                subsets["unseen_pfam_scaffold"] = {
+                    p for p in subsets["strict"] if not records[p]["pfam_match"]
+                }
+    for field in ("selection", "development", "development_family"):
+        flag = field + "_match"
+        if flag in example:
+            subsets["unseen_" + field] = {p for p, r in records.items() if not r[flag]}
+    for flag in ("msa_eligible", "msa_exact_core", "msa_exact_construct"):
+        if flag in example:
+            subsets[flag] = {p for p, row in records.items() if row[flag]}
+    # Check the influence of a single large family without consulting outcomes.
+    names, counts = np.unique(list(clusters.values()), return_counts=True)
+    if len(names) > 1 and np.sum(counts == counts.max()) == 1:
+        largest = names[counts.argmax()]
+        subsets["without_largest_group"] = {
+            p for p, group in clusters.items() if group != largest
+        }
+    return subsets
+
+
 def compare(manifest, labels, scores, generator=None, *, include_preview2=False):
     records, clusters = metadata(manifest)
     labels = index(labels, records, scores=False)
@@ -267,30 +298,7 @@ def compare(manifest, labels, scores, generator=None, *, include_preview2=False)
             / len(records)
             for method in ("native", "ensemble", "oracle5")
         }
-    subsets = {"all": set(records)}
-    if "uniprot_match" in manifest[0]:
-        unseen = {p for p, r in records.items() if not r["uniprot_match"]}
-        subsets["unseen_uniprot"] = unseen
-        if "scaffold_match" in manifest[0]:
-            subsets["strict"] = {p for p in unseen if not records[p]["scaffold_match"]}
-            if "pfam_match" in manifest[0]:
-                subsets["unseen_pfam_scaffold"] = {
-                    p for p in subsets["strict"] if not records[p]["pfam_match"]
-                }
-    for field in ("selection", "development", "development_family"):
-        flag = field + "_match"
-        if flag in manifest[0]:
-            subsets["unseen_" + field] = {p for p, r in records.items() if not r[flag]}
-    for flag in ("msa_eligible", "msa_exact_core", "msa_exact_construct"):
-        if flag in manifest[0]:
-            subsets[flag] = {p for p, row in records.items() if row[flag]}
-    # Check the influence of a single large family without consulting outcomes.
-    names, counts = np.unique(list(clusters.values()), return_counts=True)
-    if len(names) > 1 and np.sum(counts == counts.max()) == 1:
-        largest = names[counts.argmax()]
-        subsets["without_largest_group"] = {
-            p for p, group in clusters.items() if group != largest
-        }
+    subsets = subsets_for(records, clusters)
     matched = {k: panel(ids, complete, records, clusters) for k, ids in subsets.items()}
     count = matched["all"]["systems"]
     coverage.update(matched=count, partial=count < len(records))
@@ -309,6 +317,12 @@ def compare(manifest, labels, scores, generator=None, *, include_preview2=False)
             g: panel(records, {g: data}, records, clusters)
             for g, data in complete.items()
         }
+    if include_preview2 and count:
+        ids = matched["all"]["pdb"]
+        paired = Paired(
+            [records[p]["uniprot"] for p in ids], [clusters[p] for p in ids]
+        )
+        result["exploratory"] = pool(ids, labels, scores, paired)
     return result
 
 

@@ -6,6 +6,131 @@ pick it more often than the generator's own confidence score? Only the second
 question measures ranking. The earlier 12-system hardware and parsing check
 and all five of its proteins are excluded.
 
+**What is the ensemble?** It is a single MLX checkpoint combining two
+GNINA-based pose rankers. The first was fine-tuned on 535 DecoyDB
+complexes. The second continued training on CrossDocked and an expanded
+2,854-complex DecoyDB set. We combine their raw pose logits with weights
+of 20% and 80%, respectively, then apply a calibration learned on separate
+data. Both members share four convolutional blocks and run in one pass.
+The three cofolding models supply candidate structures. None of their
+confidence scores enter this ensemble. See the [training and export
+details](gnina-ensemble.md).
+
+## Primary results with the query sequence alone
+
+We attempted 126 cases with each generator. OpenBind‑0 and Preview 2
+returned five predictions for every input. SimpleFold2 returned five
+predictions for 125. Its ligand preprocessing failed on 9SZO because it
+could not preserve stereochemistry. The table compares those same 125
+complexes across 79 proteins and 44 linked groups. We scored 1,885 poses
+in this condition and 1,585 in the separate alignment comparison below.
+
+| Generator | Own Top-1 | GNINA fast | Ensemble | Any of five | Mixed sets | Ensemble gains / losses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SimpleFold2 | 70 (56.0%) | 71 | 75 | 85 | 34 | 9 / 4 |
+| OpenBind‑0 | 1 (0.8%) | 0 | 1 | 1 | 1 | 0 / 0 |
+| OpenFold3 Preview 2 | 1 (0.8%) | 1 | 2 | 2 | 1 | 1 / 0 |
+
+On SimpleFold2 poses the ensemble improved Top-1 by 4.0 percentage
+points (95% paired interval −2.0 to +10.1, group sign-flip p = 0.313).
+Counting the missing case as a miss gives 70/126 and 75/126 respectively.
+The earlier DecoyDB checkpoint alone selected 76 of 125. These results
+do not establish a consistent benefit from blending the two checkpoints.
+
+Without homologs or templates, very few OpenFold3 predictions had a usable
+ligand pose. The median of the best of five pocket Cα RMSDs was 11.16 Å
+for OpenBind‑0 and 11.36 Å for Preview 2, versus 0.44 Å for SimpleFold2.
+Only one candidate set per OpenFold3 checkpoint could distinguish rankers.
+These are specific results for this restricted input mode and software.
+
+### What the sequence alignments changed
+
+Holding the 105 matched cases fixed, the number of correct native Top-1
+predictions changed from **1 to 58** for OpenBind‑0, **1 to 54** for
+Preview 2 and **64 to 67** for SimpleFold2. For the same cases SimpleFold2
+plus the GNINA ensemble went from 69 to 67. The main difference here
+is the sensitivity of OpenFold3 to input information. The comparison
+cannot separate the effects of pretraining, architecture and preprocessing.
+
+## Results with alignments
+
+**SimpleFold2's own score selected the most correct poses on the matched
+panel. GNINA made the largest difference for Preview 2.** The supplementary
+alignment set contained 106 cases. We report the 105 complexes from 67
+proteins and 36 linked groups that all three generators completed.
+SimpleFold2 could not construct the input for 9SZO with the specified
+stereochemistry. We kept the molecule unchanged and counted the failure
+in end-to-end yield. Both OpenFold3 checkpoints succeeded on that case.
+
+| Generator | Own Top-1 | GNINA fast | Ensemble | Any of five | Mixed sets | Ensemble gains / losses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SimpleFold2 | 67 (63.8%) | 67 | 67 | 78 | 31 | 5 / 5 |
+| OpenBind‑0 | 58 (55.2%) | 59 | 60 | 68 | 22 | 5 / 3 |
+| OpenFold3 Preview 2 | 54 (51.4%) | 61 | 61 | 69 | 23 | 7 / 0 |
+
+SimpleFold2's lead over OpenBind‑0 was 8.6 percentage points (95% paired
+interval −5.2 to +17.0). Against Preview 2 it was 12.4 points (0.0 to
++24.4). On the 57 matched cases with no training, validation or calibration
+protein or scaffold match, SimpleFold2 and OpenBind‑0 tied at 36. The lead
+depends on which proteins and ligands are evaluated.
+
+OpenBind‑0 led Preview 2 by four Top-1 hits, with 11 paired gains and
+seven losses (+3.8 points, −3.7 to +17.7). The generators had very similar
+five-pose coverage, 68 and 69. A common GNINA ensemble selected 60 and
+61 correct poses respectively. We cannot attribute this difference to
+training-set size, architecture or confidence tuning in isolation.
+
+The ensemble changed Top-1 by 0.0 points on SimpleFold2 (−6.5 to +7.3),
++1.9 on OpenBind‑0 (−6.3 to +6.4) and +6.7 on Preview 2 (+1.2 to +10.8).
+The seven Preview 2 improvements came from only four independent groups
+(exact paired p = 0.125). The data do not justify making the ensemble
+the default over fast. Median ligand RMSD for the generator's pick and
+the ensemble's pick was 1.21 and 1.17 Å on SimpleFold2, 1.45 and 1.46 Å
+on OpenBind‑0, and 1.83 and 1.45 Å on Preview 2.
+
+### Can the generators complement each other?
+
+These are **exploratory** comparisons made after seeing the results.
+We pooled predictions for each complex, keeping each ligand with its own
+predicted receptor. We ranked by frozen GNINA scores without fitting a
+new calibration. Each row still selects a single pose for each of the
+same 105 complexes.
+
+| Candidate sources | Candidates | Fast hits | Ensemble hits | Any correct candidate |
+| --- | ---: | ---: | ---: | ---: |
+| SimpleFold2 | 5 | 67 | 67 | 78 |
+| SimpleFold2 and OpenBind‑0 | 10 | 68 | 69 | 88 |
+| All three generators | 15 | 73 | 76 | 92 |
+
+OpenBind‑0 contributed ten cases that had no usable SimpleFold2 candidate.
+Preview 2 added four more. With all 15 predictions the ensemble gained
+15 cases and lost six relative to SimpleFold2 alone (+8.6 points,
+interval 0.0 to +18.8, group sign-flip p = 0.109). Against fast on those
+identical 15 predictions, the ensemble gained four and lost one (+2.9
+points, interval −0.8 to +9.0, p = 0.375). The first comparison changes
+the candidate generator and budget. Only the second isolates the ranker.
+
+We also averaged over all 1,500 ways to take two samples from each of
+two generators and one from the third. Each complex contributes one
+expected outcome. With five candidates, the ensemble achieved 69.5%,
+versus 68.1% for fast and 63.8% for SimpleFold2's original Top-1.
+The ensemble difference from SimpleFold2 was +5.7 points (−2.7 to +13.3).
+This controls the number of scored poses. It still requires three model
+runs and does not control GPU time.
+
+If two choices are useful, SimpleFold2's first two covered 69 cases.
+Keeping its first choice and using the ensemble's highest-ranked other
+sample covered 73. Returning the first choice of SimpleFold2 and the
+first choice of OpenBind‑0 covered 79. These count a hit anywhere in the
+shortlist. They cannot be compared directly to single-pose success.
+
+The 15-pose pool still leaves 16 recoverable selection errors and 13
+cases with no close candidate. This motivates testing a small selector
+that combines native confidence, the gap to the runner-up, GNINA scores
+and agreement between generators. Fit it on earlier, separately licensed
+examples and test it once on new proteins and scaffolds. This panel has
+already informed the design and should stay out of fitting and selection.
+
 ## Frozen test set
 
 The [panel](gnina-post-panel.json) contains 126 X-ray complexes released
@@ -65,7 +190,7 @@ performance may differ substantially from runs with MSAs and templates.
 In an initial run we incorrectly disabled the query MSA features as well
 as the remote MSA server. Tensor checks on an excluded control revealed an
 all-gap row and a zero profile across all 120 residues in both OpenFold3
-versions. We excluded those predictions from the main evaluation. Enabling
+versions. We excluded those predictions from both reported conditions. Enabling
 the local query row with the server off restored all 120 residues, and
 every MSA feature matched an explicit one-sequence file. This correction
 uses the original panel, sequence, ligand, weights and sampling budget.
@@ -74,7 +199,7 @@ uses the original panel, sequence, ligand, weights and sampling budget.
   uses the 174k checkpoint with a June 2025 training cutoff. It runs in
   OpenFold3 without steering or optional rollout acceleration.
 - [OpenFold3 Preview 2](https://github.com/aqlaboratory/openfold-3/tree/0.4.5)
-  uses the older 155k checkpoint and the matching 0.4.5 software. Both
+  uses the older 155k checkpoint with a 2021 cutoff and 0.4.5 software. Both
   OpenFold3 runs use three recycles and five samples at seed 42 with
   200 diffusion steps.
 - [SimpleFold2-3B](https://github.com/apple-aiml-research/ml-simplefold/tree/79af3612c0aa8972e4133085bbca23434b0bfb29)
@@ -84,6 +209,12 @@ uses the original panel, sequence, ligand, weights and sampling budget.
   standalone comparison is noncommercial research under the
   [Apple model terms](https://github.com/apple-aiml-research/ml-simplefold/blob/main/LICENSE_MODEL).
   No Apple weights or generated structures are distributed.
+
+[OpenBind‑0](https://openbind.uk/news/blog-openbind-0-advancing-open-molecular-structure-prediction/)
+is an OpenFold3 checkpoint selected for protein–ligand performance before
+adding experimental OpenBind training data. Its [release notes](https://github.com/aqlaboratory/openfold-3/releases/tag/v0.5.0)
+describe changes to training crops and normalization, as well as fixes
+to alignment profiles, pairing, depth limits and template handling.
 
 ### Supplementary human alignment control
 
@@ -104,6 +235,13 @@ six low-coverage and four low-identity mappings. Of the 106 admitted cases,
 in the reference alignment query. The files contain 503–512 rows.
 The models subsample differently, so identical files need not imply equal
 effective alignment depth. Neither condition uses structural templates.
+
+On a 324-residue input, both OpenFold3 loaders preserved all 512 supplied
+rows plus the separate query row. Preview 2's computed profile differed
+from independently counted amino-acid frequencies at all 324 positions.
+OpenBind‑0 matched the counts. We kept the [released Preview 2 implementation](https://github.com/aqlaboratory/openfold-3/blob/0.4.5/openfold3/core/data/primitives/sequence/msa.py#L1214-L1216)
+unchanged. We cannot separate the effect of preprocessing from other
+model differences in this comparison.
 
 ### Scoring and uncertainty
 
@@ -146,6 +284,20 @@ to Preview 2. Our five-sample, query-only study evaluates a different
 question.
 
 ## Reproducing the analysis
+
+The [binary outcomes](gnina-post-outcomes.csv) give a row per completed
+system, generator and input condition. Each selector column records
+whether its chosen pose was a hit. The `positive_poses` column counts hits
+among the five. The [summary](gnina-post-results.csv) reports matched
+fractions and paired differences for every cohort. A blank contrast
+indicates the generator's own ranking, the reference for that comparison.
+The [pooling report](gnina-post-pooled.json) covers separate post-hoc
+analyses requiring all three generators. It uses full-precision scores
+internally and resolves cross-generator ties in SimpleFold2, OpenBind‑0,
+Preview 2 order. No system is counted more than once per estimate.
+
+Run `python -m pytest -q tests/test_gnina_post_compare.py` to reproduce
+the grouped analysis from the committed outcomes without any weights.
 
 The panel records release dates, label asym IDs, identifiers, group labels
 and overlap flags. The original full manifest SHA-256 is
