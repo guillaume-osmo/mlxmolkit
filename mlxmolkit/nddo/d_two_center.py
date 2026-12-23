@@ -121,10 +121,8 @@ def _pair_key(p1, p2, c1, c2):
 
 
 def _tetci_first(a, b):
-    # TETCI YX requires the d-bearing centre first, including P-Se and S-I.
-    if a.feather and b.feather:
-        return (a.n_basis, a.Z) >= (b.n_basis, b.Z)
-    return a.Z >= b.Z
+    # TETCI YX requires the d-bearing centre first, including P-Se and Ge-Cl.
+    return (a.n_basis, a.Z) >= (b.n_basis, b.Z)
 
 
 def _tetci_key(pa, pb, ca, cb):
@@ -312,13 +310,13 @@ def _tetci_pair_w(p1, p2, coord1, coord2):
         qn = constants_np.qn_int
         qnD_int = constants_np.qnD_int
         tore = np.array([0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
-                         0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0] + [0.0]*60)
+                         0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0] + [0.0]*88)
     const = FakeConst()
-    # PM7 transition atoms use ddpo screening, distinct from main-group calpar.
+    # Transition atoms use ddpo screening, distinct from main-group calpar.
     from .two_center_integrals import _compute_multipole_params
     from dataclasses import replace
-    const.pm7_multipoles = {p.Z: _compute_multipole_params(replace(p, d_screening=True))
-                           for p in _plist if not isinstance(p, int) and p.feather and p.d_electrons}
+    const.transition_multipoles = {p.Z: _compute_multipole_params(replace(p, d_screening=True))
+                                   for p in _plist if not isinstance(p, int) and p.d_electrons}
     const.tore = const.tore.copy()
     for p in _plist:
         if not isinstance(p, int):
@@ -326,7 +324,7 @@ def _tetci_pair_w(p1, p2, coord1, coord2):
     w, e1b, e2a, _, _, _, _ = two_elec_two_center_int(
         const, idxi, idxj, ni, nj, xij, rij, Z,
         zetas, zetap, zetad, zs, zp, zd,
-        gss, gpp, gp2, hsp, F0SD, G2SD, rho_core, alpha, chi, 'PM7' if pa.feather and pb.feather else 'PM6'
+        gss, gpp, gp2, hsp, F0SD, G2SD, rho_core, alpha, chi, 'PM6'
     )
     # First pair (the real pair we care about; phantom pairs come after).
     return w[0], (_tetci_first(p1, p2))
@@ -397,13 +395,13 @@ def _tetci_pairs_w(pair_specs):
         qn = constants_np.qn_int
         qnD_int = constants_np.qnD_int
         tore = np.array([0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
-                         0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0] + [0.0] * 60)
+                         0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0] + [0.0] * 88)
 
     const = FakeConst()
     from .two_center_integrals import _compute_multipole_params
     from dataclasses import replace
-    const.pm7_multipoles = {p.Z: _compute_multipole_params(replace(p, d_screening=True))
-                           for p in _plist if p.feather and p.d_electrons}
+    const.transition_multipoles = {p.Z: _compute_multipole_params(replace(p, d_screening=True))
+                                   for p in _plist if p.d_electrons}
     const.tore = const.tore.copy()
     for p in _plist:
         const.tore[p.Z] = p.n_valence
@@ -412,7 +410,7 @@ def _tetci_pairs_w(pair_specs):
         zetas, zetap, zetad, zs, zp, zd,
         col('g_ss'), col('g_pp'), col('g_p2'), col('h_sp'),
         col('F0SD'), col('G2SD'), col('rho_core'), col('alpha'),
-        np.zeros_like(zetas), 'PM7' if all(p.feather for p in _plist) else 'PM6')
+        np.zeros_like(zetas), 'PM6')
     return [(w[k], order[k]) for k in range(n_pairs)]
 
 

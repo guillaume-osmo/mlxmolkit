@@ -156,7 +156,7 @@ def _two_centre_packed(pA, pB, rA, rB, dense=None, tetci=None) -> np.ndarray:
                 da = np.arange(nA)*(np.arange(nA)+3)//2
                 db = np.arange(nB)*(np.arange(nB)+3)//2
                 result[np.ix_(da, db)] += point
-            if pA.feather and pB.feather and (pA.d_electrons or pB.d_electrons):
+            if pA.d_electrons or pB.d_electrons:
                 # repp supplies the sp corner with calpar, while rijkl uses ddpo.
                 sp, _, _ = rotate_integrals_to_molecular_frame(pA, pB, rA, rB)
                 sa, sb = min(nA, 4), min(nB, 4)
@@ -479,9 +479,9 @@ def prepare_batch(
             for k, pos in enumerate(positions):
                 a, b = sp_params[pos]
                 ra, rb = sp_coords[pos]
-                if b.feather and b.rho_core and b.rho_core > 1e-5:
+                if b.rho_core and b.rho_core > 1e-5:
                     att_a[k] = _pair_core_attraction(a, b, ra, rb)
-                if a.feather and a.rho_core and a.rho_core > 1e-5:
+                if a.rho_core and a.rho_core > 1e-5:
                     att_b[k] = _pair_core_attraction(b, a, rb, ra)
             _acc_idx.append((off[:, None, None] + rows_a[:, :, None] * MB
                              + rows_a[:, None, :]).ravel())

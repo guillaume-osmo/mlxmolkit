@@ -42,7 +42,7 @@ against central differences, and ethanol optimization convergence.
 | PM5 | Blocked: genuine model/parameters unavailable in OpenMOPAC. Explicit error in parameter, scalar and batch APIs, tested for both name cases. |
 | MNDO | New eleven-element sp port; wider MNDO element coverage remains unported. |
 | AM1, RM1, PM3 | Existing native ports, included in the full regression run. |
-| PM6, PM6-ORG, PM6-D3/H4/X variants | Existing native ports; PM6_D is an alias, not another Hamiltonian. |
+| PM6, PM6-ORG, PM6-D3/H4/X variants | Existing native ports; PM6 covers 60 elements with Sc–Cu, Y–Ag, La and Lu–Au (`tests/test_transition_metals.py`). PM6_D is an alias, not another Hamiltonian. |
 | MNDO/d | Not ported: requires method-specific d/core parameters and diatomic repulsion, with independent energy/gradient gates. |
 | PM7 | Native 40-element closed-shell port, including Sc–Cu, complete corrections/gradient and CPU/Metal batch; see [validation](PM7_PORT.md). |
 | PM7-TS | Not ported; requires its own model parameters and validation. |

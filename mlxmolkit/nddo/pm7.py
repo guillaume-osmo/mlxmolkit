@@ -110,7 +110,7 @@ def core_radius(p):
 
 def core_partner(p):
     """A nucleus uses po(9), while its electron monopole uses po(1)."""
-    if not p.feather or not p.rho_core or p.rho_core <= 1e-5:
+    if not p.rho_core or p.rho_core <= 1e-5:
         return p
     from dataclasses import replace
     from .constants import HARTREE_TO_EV
@@ -132,8 +132,23 @@ def _transition_parameters(p):
     p.gpp, p.gp2 = f0+.16*f2, f0-.08*f2
 
 
+# How often F0(sd), F0(dd), G2(sd), F2(dd) and F4(dd) occur in the ground state of the atom
+# (OpenMOPAC mndod.F90 eiscor).
+_EISCOR = {
+    21: (2, 0, 1, 0, 0), 22: (4, 1, 2, 8, 1), 23: (6, 3, 3, 15, 8), 24: (5, 10, 5, 35, 35),
+    25: (10, 10, 5, 35, 35), 26: (12, 15, 6, 35, 35), 27: (14, 21, 7, 43, 36),
+    28: (16, 28, 8, 50, 43), 29: (10, 45, 5, 70, 70),
+    39: (2, 0, 1, 0, 0), 40: (4, 1, 2, 8, 1), 41: (4, 6, 4, 21, 21), 42: (5, 10, 5, 35, 35),
+    43: (10, 10, 5, 35, 35), 44: (7, 21, 5, 43, 36), 45: (8, 28, 5, 50, 43),
+    46: (0, 45, 0, 70, 70), 47: (10, 45, 5, 70, 70),
+    57: (2, 0, 1, 0, 0), 71: (2, 0, 1, 0, 0), 72: (4, 1, 2, 8, 1), 73: (6, 3, 3, 15, 8),
+    74: (5, 10, 5, 35, 35), 75: (10, 10, 5, 35, 35), 76: (12, 15, 6, 35, 35),
+    77: (14, 21, 7, 43, 36), 78: (9, 36, 5, 56, 56), 79: (10, 45, 5, 70, 70),
+}
+
+
 def _d_isolated_correction(p):
-    """OpenMOPAC inighd/eiscor, occupied d shells Sc through Cu."""
+    """OpenMOPAC inighd/eiscor: the d-shell part of a transition atom's energy."""
     if not p.d_electrons:
         return 0.
     from .params import principal_qn
@@ -143,12 +158,8 @@ def _d_isolated_correction(p):
     r016 = p.F0SD if p.F0SD > .001 else sc(0,ns,s,ns,s,nd,d,nd,d)
     r244 = p.G2SD if p.G2SD > .001 else sc(2,ns,s,nd,d,ns,s,nd,d)
     r066, r266, r466 = [sc(k,nd,d,nd,d,nd,d,nd,d) for k in (0,2,4)]
-    i = p.Z-21
-    return ([2,4,6,5,10,12,14,16,10][i]*r016
-            + [0,1,3,10,10,15,21,28,45][i]*r066
-            - [1,2,3,5,5,6,7,8,5][i]*r244/5
-            - [0,8,15,35,35,35,43,50,70][i]*r266/49
-            - [0,1,8,35,35,35,36,43,70][i]*r466/49)
+    n016, n066, n244, n266, n466 = _EISCOR[p.Z]
+    return n016*r016 + n066*r066 - n244*r244/5 - n266*r266/49 - n466*r466/49
 
 
 def transition_core(block, p, partner):

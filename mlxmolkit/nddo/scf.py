@@ -522,7 +522,7 @@ def _build_core_hamiltonian(atoms, coords, info, pair_ws=None):
     # path, which is not expressible through the sp rotation. The sp pairs are
     # rotated in one batched call, and e1b and e2a are slices of w:
     #   e1b = -Z_B w[:, :, 0, 0]   on A,      e2a = -Z_A w[0, 0, :, :]   on B.
-    special_core = np.array([p.feather and bool(p.rho_core and p.rho_core > 1e-5) for p in params])
+    special_core = np.array([bool(p.rho_core and p.rho_core > 1e-5) for p in params])
     att_sp = (nb[iu] != 9) & (nb[ju] != 9) & ~special_core[iu] & ~special_core[ju]
     for i, j in zip(iu[~att_sp].tolist(), ju[~att_sp].tolist()):
         si, nA = starts[i], nb[i]
@@ -1145,6 +1145,140 @@ def _scf_density_mix(delta: float, has_d: bool, *, warmup: bool) -> float:
     return 0.8
 
 
+def _run_scf(H, P, fock, n_occ, has_d, max_iter, conv_tol, warm_start=False, verbose=False):
+    """Iterate from the density P to self-consistency, with ``fock(P)`` = H + G(P).
+
+    Returns (electronic energy, density, Fock matrix, eigenvalues, converged, iterations).
+    """
+    n_basis = len(H)
+
+    # DIIS (Direct Inversion in the Iterative Subspace) storage. The stored
+    # matrices live in two (diis_max, n^2) buffers and the error-overlap matrix
+    # B is kept incrementally: a new vector costs one (diis_max, n^2) @ (n^2,)
+    # product instead of nd^2 full-matrix reductions per iteration.
+    diis_max = 6
+    diis_F = np.zeros((diis_max, n_basis * n_basis))
+    diis_E = np.zeros((diis_max, n_basis * n_basis))
+    diis_B = np.zeros((diis_max, diis_max))
+    diis_slots = []      # occupied slots, oldest first
+
+    # SCF loop
+    converged = False
+    for iteration in range(max_iter):
+        # Build Fock matrix
+        F = fock(P)
+
+        # DIIS extrapolation (after first few iterations).
+        #
+        # Held off until iteration 2 from a cold start, where the first Fock
+        # matrices are built from a neutral-atom guess and are poor DIIS
+        # vectors. A converged density handed in through `P_init` is not that:
+        # it is already the right root, so there is nothing to wait for.
+        if iteration >= (0 if warm_start else 2):
+            # Error vector: e = F @ P - P @ F (commutator, should be zero at convergence)
+            e = (F @ P - P @ F).reshape(-1)
+            slot = diis_slots.pop(0) if len(diis_slots) == diis_max else len(diis_slots)
+            diis_slots.append(slot)
+            diis_F[slot] = F.reshape(-1)
+            diis_E[slot] = e
+            # B[i, j] = Tr(e_i e_j) = e_i . e_j: only the new row/column changes.
+            dots = diis_E @ e
+            diis_B[slot, :] = dots
+            diis_B[:, slot] = dots
+
+            nd = len(diis_slots)
+            if nd >= 2:
+                idx = np.asarray(diis_slots)
+                B = np.zeros((nd + 1, nd + 1))
+                B[:nd, :nd] = diis_B[np.ix_(idx, idx)]
+                B[nd, :nd] = -1.0
+                B[:nd, nd] = -1.0
+
+                rhs = np.zeros(nd + 1)
+                rhs[nd] = -1.0
+
+                try:
+                    coeffs = np.linalg.solve(B, rhs)
+                    F = (coeffs[:nd] @ diis_F[idx]).reshape(n_basis, n_basis)
+                except np.linalg.LinAlgError:
+                    pass  # fall back to un-extrapolated F
+
+        # Level shifting for d-orbital convergence
+        # Add shift to virtual orbitals to prevent oscillation
+        _delta = delta if iteration > 0 else 1.0
+        if has_d and iteration < 100 and _delta > 0.001:
+            level_shift = 5.0  # stronger level shift for d-orbital atoms
+        else:
+            level_shift = 0.0
+
+        # Diagonalize
+        eigenvalues, C = np.linalg.eigh(F)
+
+        # Apply level shift to virtual orbitals (helps d-orbital convergence).
+        # Shifting the virtual eigenvalues leaves C an eigenbasis of the shifted
+        # operator with the same ordering (every virtual sits above every
+        # occupied level), so the re-diagonalisation this used to do returned
+        # the same C up to column signs -- and the density below is built from
+        # the occupied columns only.
+        if level_shift > 0 and n_occ < n_basis:
+            eigenvalues[n_occ:] += level_shift
+
+        # Build new density matrix. One GEMM, not n_occ rank-1 updates: the
+        # loop's cost was never the outer products but the n_occ full-matrix
+        # accumulations into P_new — 80 x 194^2 element-adds per iteration on
+        # cholesterol, against 194^2 x 80 multiply-adds for the matmul.
+        C_occ = C[:, :n_occ]
+        P_new = 2.0 * (C_occ @ C_occ.T)
+
+        # Check convergence
+        delta = np.sqrt(np.mean((P_new - P) ** 2))
+        if verbose:
+            E_elec = 0.5 * np.sum(P_new * (H + F))
+            print(f"  iter {iteration:3d}: dP={delta:.2e}, E_elec={E_elec:.6f} eV")
+
+        if delta < conv_tol:
+            converged = True
+            P = P_new
+            break
+
+        # Adaptive density mixing — always mix, stronger damping for d-orbitals.
+        #
+        # The unconditional damping of the first three iterations exists to stop
+        # a neutral-atom guess oscillating while it is still far away. Applied
+        # to a `P_init` warm start it damps a density that is already close,
+        # and the measured `delta` below is a better guide from iteration 0.
+        mix = _scf_density_mix(delta, has_d, warmup=iteration < 3 and not warm_start)
+        P = mix * P_new + (1.0 - mix) * P
+
+    # Fock matrix and electronic energy of the final density
+    F = fock(P)
+    return 0.5 * np.sum(P * (H + F)), P, F, eigenvalues, converged, iteration + 1
+
+
+def _has_open_d_shell(params) -> bool:
+    """True if a PM6 transition metal is present, whose SCF has several solutions.
+
+    PM7 keeps its single start: its CPU and Metal batches are validated against each other.
+    """
+    return any(p.d_electrons and not p.feather for p in params)
+
+
+def _neutral_atom_occupation(p: ElementParams) -> np.ndarray:
+    """Electrons per orbital in the starting density of a neutral, spherical atom (MOPAC moldat)."""
+    occupation = np.zeros(p.n_basis)
+    if p.d_electrons and not p.feather:
+        # s first, then the d shell, then whatever is left in p
+        n_s = min(p.n_valence, 2)
+        n_d = min(p.n_valence - n_s, 10)
+        occupation[0] = n_s
+        occupation[1:4] = (p.n_valence - n_s - n_d) / 3.0
+        occupation[4:9] = n_d / 5.0
+    else:
+        n_sp = min(p.n_basis, 4)
+        occupation[:n_sp] = p.n_valence / n_sp
+    return occupation
+
+
 def nddo_energy(
     atoms: list[int],
     coords: np.ndarray,
@@ -1274,9 +1408,12 @@ def _nddo_energy_at_geometry(
     P = np.zeros((n_basis, n_basis))
     for i, p in enumerate(params):
         sA = starts_per_atom[i]
-        n_sp = min(p.n_basis, 4)
-        for k in range(n_sp):
-            P[sA + k, sA + k] = p.n_valence / n_sp
+        for k, occupation in enumerate(_neutral_atom_occupation(p)):
+            P[sA + k, sA + k] = occupation
+    metal = _has_open_d_shell(params)
+    if metal:
+        # MOPAC spreads the charge of an ion over all orbitals of the start
+        P -= np.eye(n_basis) * molecular_charge / n_basis
 
     # A caller stepping along a reaction path or a geometry optimisation has
     # a converged density from the previous step, and consecutive geometries
@@ -1331,109 +1468,32 @@ def _nddo_energy_at_geometry(
     _fock_plan_ = _fock_plan(info, atoms, coords, pair_ws=_pair_ws)
     has_d = any(p.n_basis > 4 for p in params)
 
-    # DIIS (Direct Inversion in the Iterative Subspace) storage. The stored
-    # matrices live in two (diis_max, n^2) buffers and the error-overlap matrix
-    # B is kept incrementally: a new vector costs one (diis_max, n^2) @ (n^2,)
-    # product instead of nd^2 full-matrix reductions per iteration.
-    diis_max = 6
-    diis_F = np.zeros((diis_max, n_basis * n_basis))
-    diis_E = np.zeros((diis_max, n_basis * n_basis))
-    diis_B = np.zeros((diis_max, diis_max))
-    diis_slots = []      # occupied slots, oldest first
+    runs = [_run_scf(H, P, lambda P: _fock(H, P), n_occ, has_d, max_iter, conv_tol,
+                     warm_start=warm_start, verbose=verbose)]
+    if metal and not warm_start:
+        # The partly filled d shell gives several self-consistent states, and the neutral-atom
+        # start often ends in an excited one. Try a second start, then leave saddle points.
+        from .scf_stability import annealed_density, lower_density
 
-    # SCF loop
-    converged = False
-    for iteration in range(max_iter):
-        # Build Fock matrix
-        F = _fock(H, P)
+        def fock(P):
+            return _fock(H, P)
 
-        # DIIS extrapolation (after first few iterations).
-        #
-        # Held off until iteration 2 from a cold start, where the first Fock
-        # matrices are built from a neutral-atom guess and are poor DIIS
-        # vectors. A converged density handed in through `P_init` is not that:
-        # it is already the right root, so there is nothing to wait for.
-        if iteration >= (0 if warm_start else 2):
-            # Error vector: e = F @ P - P @ F (commutator, should be zero at convergence)
-            e = (F @ P - P @ F).reshape(-1)
-            slot = diis_slots.pop(0) if len(diis_slots) == diis_max else len(diis_slots)
-            diis_slots.append(slot)
-            diis_F[slot] = F.reshape(-1)
-            diis_E[slot] = e
-            # B[i, j] = Tr(e_i e_j) = e_i . e_j: only the new row/column changes.
-            dots = diis_E @ e
-            diis_B[slot, :] = dots
-            diis_B[:, slot] = dots
+        def rank(run):
+            return not run[4], run[0]       # converged first, then lowest energy
 
-            nd = len(diis_slots)
-            if nd >= 2:
-                idx = np.asarray(diis_slots)
-                B = np.zeros((nd + 1, nd + 1))
-                B[:nd, :nd] = diis_B[np.ix_(idx, idx)]
-                B[nd, :nd] = -1.0
-                B[:nd, nd] = -1.0
-
-                rhs = np.zeros(nd + 1)
-                rhs[nd] = -1.0
-
-                try:
-                    coeffs = np.linalg.solve(B, rhs)
-                    F = (coeffs[:nd] @ diis_F[idx]).reshape(n_basis, n_basis)
-                except np.linalg.LinAlgError:
-                    pass  # fall back to un-extrapolated F
-
-        # Level shifting for d-orbital convergence
-        # Add shift to virtual orbitals to prevent oscillation
-        _delta = delta if iteration > 0 else 1.0
-        if has_d and iteration < 100 and _delta > 0.001:
-            level_shift = 5.0  # stronger level shift for d-orbital atoms
-        else:
-            level_shift = 0.0
-
-        # Diagonalize
-        eigenvalues, C = np.linalg.eigh(F)
-
-        # Apply level shift to virtual orbitals (helps d-orbital convergence).
-        # Shifting the virtual eigenvalues leaves C an eigenbasis of the shifted
-        # operator with the same ordering (every virtual sits above every
-        # occupied level), so the re-diagonalisation this used to do returned
-        # the same C up to column signs -- and the density below is built from
-        # the occupied columns only.
-        if level_shift > 0 and n_occ < n_basis:
-            eigenvalues[n_occ:] += level_shift
-
-        # Build new density matrix. One GEMM, not n_occ rank-1 updates: the
-        # loop's cost was never the outer products but the n_occ full-matrix
-        # accumulations into P_new — 80 x 194^2 element-adds per iteration on
-        # cholesterol, against 194^2 x 80 multiply-adds for the matmul.
-        C_occ = C[:, :n_occ]
-        P_new = 2.0 * (C_occ @ C_occ.T)
-
-        # Check convergence
-        delta = np.sqrt(np.mean((P_new - P) ** 2))
-        if verbose:
-            E_elec = 0.5 * np.sum(P_new * (H + F))
-            print(f"  iter {iteration:3d}: dP={delta:.2e}, E_elec={E_elec:.6f} eV")
-
-        if delta < conv_tol:
-            converged = True
-            P = P_new
-            break
-
-        # Adaptive density mixing — always mix, stronger damping for d-orbitals.
-        #
-        # The unconditional damping of the first three iterations exists to stop
-        # a neutral-atom guess oscillating while it is still far away. Applied
-        # to a `P_init` warm start it damps a density that is already close,
-        # and the measured `delta` below is a better guide from iteration 0.
-        mix = _scf_density_mix(delta, has_d, warmup=iteration < 3 and not warm_start)
-        P = mix * P_new + (1.0 - mix) * P
-
-    # Final Fock with converged density
-    F = _fock(H, P)
-
-    # Electronic energy
-    E_elec = 0.5 * np.sum(P * (H + F))
+        runs.append(_run_scf(H, annealed_density(fock, P, n_occ), fock, n_occ, has_d,
+                             max_iter, conv_tol, verbose=verbose))
+        best = min(runs, key=rank)
+        for _ in range(6):
+            lower = lower_density(fock, lambda P: _fock(np.zeros_like(H), P), best[1], n_occ)
+            if lower is None:
+                break
+            trial = _run_scf(H, lower, fock, n_occ, has_d, max_iter, conv_tol, verbose=verbose)
+            if rank(trial) >= rank(best) or (best[4] and trial[0] > best[0] - 1e-6):
+                break
+            best = trial
+        runs = [best]
+    E_elec, P, F, eigenvalues, converged, n_iter = runs[0]
 
     # Nuclear repulsion — ALL PM6 variants use the PM6 PWCCT core-core; others AM1-style.
     # (PM6_D previously fell through to the AM1-style term, corrupting the heat-of-formation
@@ -1490,7 +1550,7 @@ def _nddo_energy_at_geometry(
         'heat_of_formation_kcal': E_hof_eV * EV_TO_KCAL,
         'charges': charges,
         'converged': converged,
-        'n_iter': iteration + 1,
+        'n_iter': n_iter,
         'eigenvalues': eigenvalues,
         'homo_eV': _homo,
         'lumo_eV': _lumo,
@@ -1659,6 +1719,27 @@ def nddo_energy_many(
     return results
 
 
+def _solve_metals_singly(molecules, params, solve_batch, molecular_charges, **options):
+    """Results of a batch that contains PM6 transition metals, or None if it has none.
+
+    The batch SCF runs one start per molecule. Metals need the search for the lowest state in
+    nddo_energy, so they are solved one by one and the other molecules stay in the batch.
+    """
+    metal = [_has_open_d_shell([params[z] for z in atoms]) for atoms, _ in molecules]
+    if not any(metal):
+        return None
+    charges = [0.0] * len(molecules) if molecular_charges is None else list(molecular_charges)
+    if len(charges) != len(molecules):
+        raise ValueError("molecular_charges must match the number of molecules")
+    results = [nddo_energy(atoms, coords, molecular_charge=charge, **options) if single else None
+               for (atoms, coords), charge, single in zip(molecules, charges, metal)]
+    rest = [i for i, single in enumerate(metal) if not single]
+    if rest:
+        for i, result in zip(rest, solve_batch([molecules[i] for i in rest], [charges[i] for i in rest])):
+            results[i] = result
+    return results
+
+
 def nddo_energy_batch(
     molecules: list[tuple[list[int], np.ndarray]],
     max_iter: int = 100,
@@ -1695,6 +1776,14 @@ def nddo_energy_batch(
     N = len(molecules)
     if N == 0:
         return []
+
+    split = _solve_metals_singly(
+        molecules, PARAMS,
+        lambda rest, charges: nddo_energy_batch(rest, max_iter, conv_tol, use_metal, verbose,
+                                                method, charges, density_solver),
+        molecular_charges, max_iter=max_iter, conv_tol=conv_tol, method=method)
+    if split is not None:
+        return split
 
     if use_metal:
         try:
@@ -2007,6 +2096,19 @@ def rm1_energy_batch_mlx(
         def solve_lu(A, rhs):
             return mx.linalg.solve(A, rhs, stream=mx.cpu)
 
+    PARAMS = get_params(method)
+    N = len(molecules)
+    if N == 0:
+        return []
+
+    split = _solve_metals_singly(
+        molecules, PARAMS,
+        lambda rest, charges: rm1_energy_batch_mlx(rest, max_iter, conv_tol, verbose, method,
+                                                   charges, density_solver),
+        molecular_charges, max_iter=max_iter, conv_tol=conv_tol, method=method)
+    if split is not None:
+        return split
+
     # This path runs the SCF in float32, whose density-RMS noise floor is
     # ~1e-5. A tighter conv_tol (e.g. the 1e-6 default) can never be tripped —
     # dP oscillates in the float32 noise forever, the loop burns all max_iter,
@@ -2014,11 +2116,6 @@ def rm1_energy_batch_mlx(
     # tolerance at the achievable float32 limit (charges still match the
     # float64 single path to ~2e-5 e, far below AM1-BCC's own method error).
     conv_tol = max(conv_tol, 1e-5)
-    PARAMS = get_params(method)
-    N = len(molecules)
-    if N == 0:
-        return []
-
     batch = prepare_batch(molecules, param_dict=PARAMS,
                           molecular_charges=molecular_charges,
                           method=method)

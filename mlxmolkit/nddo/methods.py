@@ -381,138 +381,21 @@ for _z, _p in PM3_PARAMS.items():
     _p.eisol = _compute_eisol(_p)
 
 
-# PM6 sp-only parameters (Stewart 2007) from PYSEQM/MOPAC CSV
-# Uses sp basis like AM1/PM3 but PM6-optimized parameters
-# More polarized charges than PM3 — better for COSMO-RS
-PM6_SP_PARAMS: Dict[int, ElementParams] = {
-    1: ElementParams(
-        Z=1, symbol="H", n_basis=1, n_valence=1, eheat=52.102,
-        Uss=-11.24696, Upp=0.0,
-        zeta_s=1.26864, zeta_p=0.0,
-        beta_s=-8.35298, beta_p=0.0,
-        gss=14.44869, gsp=0.0, gpp=0.0, gp2=0.0, hsp=0.0,
-        alpha=3.35639,
-        gauss_K=[0.024184, 0.0, 0.0, 0.0],
-        gauss_L=[3.055953, 0.0, 0.0, 0.0],
-        gauss_M=[1.786011, 0.0, 0.0, 0.0],
-    ),
-    6: ElementParams(
-        Z=6, symbol="C", n_basis=4, n_valence=4, eheat=170.89,
-        Uss=-51.08965, Upp=-39.93792,
-        zeta_s=2.04756, zeta_p=1.70284,
-        beta_s=-15.38524, beta_p=-7.47193,
-        gss=13.33552, gsp=11.52813, gpp=10.77833, gp2=9.48621, hsp=0.71732,
-        alpha=2.70781,
-        gauss_K=[0.0463, 0.0, 0.0, 0.0],
-        gauss_L=[2.10021, 0.0, 0.0, 0.0],
-        gauss_M=[1.33396, 0.0, 0.0, 0.0],
-    ),
-    7: ElementParams(
-        Z=7, symbol="N", n_basis=4, n_valence=5, eheat=113.0,
-        Uss=-57.78482, Upp=-49.89304,
-        zeta_s=2.38041, zeta_p=1.99925,
-        beta_s=-17.97938, beta_p=-15.05502,
-        gss=12.35703, gsp=9.63619, gpp=12.57076, gp2=10.57643, hsp=2.87154,
-        alpha=2.83054,
-        gauss_K=[-0.001436, 0.0, 0.0, 0.0],
-        gauss_L=[0.495196, 0.0, 0.0, 0.0],
-        gauss_M=[1.704857, 0.0, 0.0, 0.0],
-    ),
-    8: ElementParams(
-        Z=8, symbol="O", n_basis=4, n_valence=6, eheat=59.559,
-        Uss=-91.67876, Upp=-70.46095,
-        zeta_s=5.42175, zeta_p=2.27096,
-        beta_s=-65.63514, beta_p=-21.6226,
-        gss=11.30404, gsp=15.80742, gpp=13.6182, gp2=10.33277, hsp=5.0108,
-        alpha=3.2171,
-        gauss_K=[-0.01777, 0.0, 0.0, 0.0],
-        gauss_L=[3.05831, 0.0, 0.0, 0.0],
-        gauss_M=[1.89644, 0.0, 0.0, 0.0],
-    ),
-    9: ElementParams(
-        Z=9, symbol="F", n_basis=4, n_valence=7, eheat=18.89,
-        Uss=-140.22563, Upp=-98.77804,
-        zeta_s=6.04385, zeta_p=2.90672,
-        beta_s=-69.92259, beta_p=-30.44816,
-        gss=12.44682, gsp=18.49608, gpp=8.41737, gp2=12.17982, hsp=2.60438,
-        alpha=3.35892,
-        gauss_K=[-0.01079, 0.0, 0.0, 0.0],
-        gauss_L=[6.00465, 0.0, 0.0, 0.0],
-        gauss_M=[1.84772, 0.0, 0.0, 0.0],
-    ),
-    15: ElementParams(
-        Z=15, symbol="P", n_basis=4, n_valence=5, eheat=75.57,
-        Uss=-48.72991, Upp=-40.35469,
-        zeta_s=2.15803, zeta_p=1.80534,
-        beta_s=-14.58378, beta_p=-11.74473,
-        gss=8.75886, gsp=8.48368, gpp=8.66275, gp2=7.73426, hsp=0.87168,
-        alpha=1.94053,
-        gauss_K=[-0.03432, 0.0, 0.0, 0.0],
-        gauss_L=[6.00139, 0.0, 0.0, 0.0],
-        gauss_M=[2.29674, 0.0, 0.0, 0.0],
-    ),
-    16: ElementParams(
-        Z=16, symbol="S", n_basis=4, n_valence=6, eheat=66.4,
-        Uss=-47.530706, Upp=-39.191045,
-        zeta_s=2.192844, zeta_p=1.841078,
-        beta_s=-13.82744, beta_p=-7.66461,
-        gss=9.17035, gsp=5.944296, gpp=8.165473, gp2=7.301878, hsp=5.005404,
-        alpha=2.26971,
-        gauss_K=[-0.036928, 0.0, 0.0, 0.0],
-        gauss_L=[1.795067, 0.0, 0.0, 0.0],
-        gauss_M=[2.082618, 0.0, 0.0, 0.0],
-    ),
-    17: ElementParams(
-        Z=17, symbol="Cl", n_basis=4, n_valence=7, eheat=28.99,
-        Uss=-61.38993, Upp=-54.4828,
-        zeta_s=2.63705, zeta_p=2.11815,
-        beta_s=-2.36799, beta_p=-13.80214,
-        gss=11.14265, gsp=7.48788, gpp=9.55189, gp2=8.12844, hsp=5.00427,
-        alpha=2.5173,
-        gauss_K=[-0.01321, 0.0, 0.0, 0.0],
-        gauss_L=[3.68702, 0.0, 0.0, 0.0],
-        gauss_M=[2.54463, 0.0, 0.0, 0.0],
-    ),
-    35: ElementParams(
-        Z=35, symbol="Br", n_basis=4, n_valence=7, eheat=26.74,
-        Uss=-45.83436, Upp=-50.29368,
-        zeta_s=4.67068, zeta_p=2.03563,
-        beta_s=-32.13166, beta_p=-9.51448,
-        gss=7.61679, gsp=5.01042, gpp=9.64922, gp2=8.34379, hsp=4.99655,
-        alpha=2.51184,
-        gauss_K=[-0.005, 0.0, 0.0, 0.0],
-        gauss_L=[6.00129, 0.0, 0.0, 0.0],
-        gauss_M=[2.89515, 0.0, 0.0, 0.0],
-    ),
-    53: ElementParams(
-        Z=53, symbol="I", n_basis=4, n_valence=7, eheat=25.517,
-        Uss=-59.97323, Upp=-56.45983,
-        zeta_s=4.49865, zeta_p=1.91707,
-        beta_s=-30.52248, beta_p=-5.94212,
-        gss=7.23476, gsp=9.15441, gpp=9.87747, gp2=8.03592, hsp=5.00422,
-        alpha=1.99019,
-        gauss_K=[-0.03552, 0.0, 0.0, 0.0],
-        gauss_L=[1.74439, 0.0, 0.0, 0.0],
-        gauss_M=[1.22384, 0.0, 0.0, 0.0],
-    ),
-}
-
-for _z, _p in PM6_SP_PARAMS.items():
-    _p.eisol = _compute_eisol(_p)
-
-
 # PM6 full with d-orbitals
 from .atomic_heats import atomic_heat
+from .params import _eisol_coefficients, principal_qn
+from .pm7 import _d_isolated_correction, _transition_parameters
 from .pm6_params import PM6_FULL_PARAMS
 
 # --- Extend PM6_FULL_PARAMS to the FULL main-group periodic table from the bundled MOPAC CSV (Stewart PM6,
-# via PYSEQM). PM6 uses d-orbitals for Al,Si,P,S,Cl,Sc-Cu,As,Br,Sb,I; the sp-only variant MIS-CHARGES them
+# via PYSEQM, plus Sc-Cu, Y-Ag, La and Lu-Au from OpenMOPAC). PM6 uses d-orbitals for these metals and for Al,Si,P,S,Cl,As,Br,Sb,I; the sp-only variant MIS-CHARGES them
 # (e.g. sulfone S, phosphate P under-polarized), so d-PM6 is the ONLY PM6 exposed. Elements already present
 # (energy-calibrated) are kept; new ones take their atomic heat from MOPAC's own eheat table
 # (see atomic_heats.py), so heats of formation are right for them too, not just charges.
 _PM6_TORE = {1:1,3:1,4:2,5:3,6:4,7:5,8:6,9:7,11:1,12:2,13:3,14:4,15:5,16:6,17:7,19:1,20:2,21:3,22:4,23:5,
-             24:6,25:7,26:8,27:9,28:10,29:11,30:12,31:3,32:4,33:5,34:6,35:7,37:1,38:2,39:3,40:4,41:5,42:6,
-             43:7,44:8,45:9,46:10,47:11,48:12,49:3,50:4,51:5,52:6,53:7}
+             24:6,25:7,26:8,27:9,28:10,29:11,30:2,31:3,32:4,33:5,34:6,35:7,37:1,38:2,39:3,40:4,41:5,42:6,
+             43:7,44:8,45:9,46:10,47:11,48:2,49:3,50:4,51:5,52:6,53:7,
+             57:3,71:3,72:4,73:5,74:6,75:7,76:8,77:9,78:10,79:11,80:2}
 
 def _sf(row, key):                                          # safe float (blank CSV cell -> 0.0)
     v = row.get(key, "")
@@ -548,7 +431,15 @@ def _augment_pm6_full_from_mopac_csv() -> None:
             # Elements added here used to carry eisol = 0.0 alongside the
             # placeholder eheat, which made a heat of formation containing them
             # wrong by hundreds of kcal/mol while charges stayed correct.
-            PM6_FULL_PARAMS[z].eisol = _compute_eisol(PM6_FULL_PARAMS[z])
+            p = PM6_FULL_PARAMS[z]
+            p.d_electrons = _eisol_coefficients(z)[2]
+            if p.d_electrons:
+                p.d_quantum_number = principal_qn(z) - 1
+                p.tail_exponents = tuple(_sf(row, f"{shell}_orb_exp_tail") for shell in "spd")
+                p.rho_core = _sf(row, "rho_core")
+                _transition_parameters(p)
+                p.hsp = max(1e-7, p.hsp)
+            p.eisol = _compute_eisol(p) + _d_isolated_correction(p)
 
 _augment_pm6_full_from_mopac_csv()
 
@@ -612,7 +503,7 @@ def _augment_pm3_from_mopac_csv() -> None:
         for raw in csv.DictReader(handle, skipinitialspace=True):
             row = {k.strip(): (v.strip() if v else "") for k, v in raw.items() if k is not None}
             z = int(row["N"].strip())
-            if z in PM3_PARAMS or z not in _PM6_TORE or abs(_sf(row, "U_ss")) < 1e-6:
+            if z in PM3_PARAMS or z not in _PM6_TORE or z > 53 or abs(_sf(row, "U_ss")) < 1e-6:
                 continue   # skip elements PM3 never parameterized (blank/zero U_ss in the CSV)
             PM3_PARAMS[z] = ElementParams(
                 Z=z, symbol=row["sym"].strip(), n_basis=(1 if z == 1 else 4),

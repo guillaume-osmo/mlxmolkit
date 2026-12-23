@@ -21,6 +21,11 @@ Special cases:
        "scalar/exponent correction of C-C triple bonds"; they are applied in
        src/integrals/ccrep.F90 as `scale = scale + par1*exp(-par2*r)`, i.e.
        inside the factor multiplying Z_A*Z_B*gab, which is the form used here.
+  Si-O: extra -0.0007 * exp(-(R_ang - 2.9)^2) * Z_A*Z_B*gam term
+  pairs without parameters (chi = 0): the chi term becomes 10 * exp(-2.18 * R_ang), or
+       10 * exp(-3 * R_ang) if one atom is La-Lu, and MOPAC adds the Gaussian term twice
+
+rho0 is the additive term of the core. Sc, Fe, Ni, Y, La and Lu have their own one.
 """
 from __future__ import annotations
 
@@ -31,6 +36,7 @@ from typing import Dict, Tuple
 from .params import ANG_TO_BOHR
 
 from .constants import HARTREE_TO_EV as EV
+from .pm7 import core_radius
 
 # MOPAC's v_par6(1) and v_par6(2), from src/models/parameters_for_PM6_C.F90,
 # where they are commented "Used in ccrep for scalar/exponent correction of C-C
@@ -91,15 +97,17 @@ def pm6_pair_repulsion(zi: int, zj: int, pA, pB,
     ZA = float(pA.n_valence)
     ZB = float(pB.n_valence)
 
-    rho0A = 0.5 * EV / pA.gss if pA.gss > 0 else 0.0
-    rho0B = 0.5 * EV / pB.gss if pB.gss > 0 else 0.0
-    gam = EV / np.sqrt(R_bohr ** 2 + (rho0A + rho0B) ** 2)
+    gam = EV / np.sqrt(R_bohr ** 2 + (core_radius(pA) + core_radius(pB)) ** 2)
 
     unpolcore = 1e-8 * ((float(zi) ** (1.0/3) + float(zj) ** (1.0/3)) / R_ang) ** 12
     chi, alp = get_pwcct(zi, zj)
 
     is_XH = ((zi in (6, 7, 8)) and zj == 1) or ((zj in (6, 7, 8)) and zi == 1)
-    if is_XH:
+    no_pair = abs(chi) < 1e-5
+    if no_pair:
+        decay = 3.0 if any(56 < z < 72 for z in (zi, zj)) else 2.18
+        expo2 = unpolcore + ZA * ZB * gam * (1.0 + 10.0 * math.exp(-decay * R_ang))
+    elif is_XH:
         expo2 = unpolcore + ZA * ZB * gam * (
             1.0 + 2.0 * chi * math.exp(-alp * R_ang ** 2))
     else:
@@ -108,13 +116,15 @@ def pm6_pair_repulsion(zi: int, zj: int, pA, pB,
 
     if zi == 6 and zj == 6:
         expo2 += ZA * ZB * gam * _CC_PAR1 * math.exp(-_CC_PAR2 * R_ang)
+    if {zi, zj} == {8, 14}:
+        expo2 -= ZA * ZB * gam * 0.7e-3 * math.exp(-(R_ang - 2.9) ** 2)
 
     t4 = ZA * ZB / R_ang
     t5 = sum(pA.gauss_K[k] * math.exp(-pA.gauss_L[k] * (R_ang - pA.gauss_M[k]) ** 2)
              for k in range(4) if pA.gauss_K[k] != 0)
     t6 = sum(pB.gauss_K[k] * math.exp(-pB.gauss_L[k] * (R_ang - pB.gauss_M[k]) ** 2)
              for k in range(4) if pB.gauss_K[k] != 0)
-    return expo2 + t4 * (t5 + t6)
+    return expo2 + t4 * (t5 + t6) * (2.0 if no_pair else 1.0)
 
 
 def pm6_nuclear_repulsion(
@@ -175,26 +185,23 @@ def pm6_pair_repulsion_batch(zi, zj, pair_params, coordI, coordJ, param_dict=Non
             by_z.setdefault(int(b), pB)
     top = max(by_z) + 1
     n_val = np.zeros(top)
-    gss = np.zeros(top)
+    rho0 = np.zeros(top)
     gK = np.zeros((top, 4))
     gL = np.zeros((top, 4))
     gM = np.zeros((top, 4))
     for z, p in by_z.items():
         n_val[z] = float(p.n_valence)
-        gss[z] = p.gss
+        rho0[z] = core_radius(p)
         gK[z], gL[z], gM[z] = p.gauss_K[:4], p.gauss_L[:4], p.gauss_M[:4]
 
     ZA, ZB = n_val[zi], n_val[zj]
-    gA, gB = gss[zi], gss[zj]
-    rho0A = np.where(gA > 0, 0.5 * EV / np.where(gA > 0, gA, 1.0), 0.0)
-    rho0B = np.where(gB > 0, 0.5 * EV / np.where(gB > 0, gB, 1.0), 0.0)
-    gam = EV / np.sqrt(R_bohr ** 2 + (rho0A + rho0B) ** 2)
+    gam = EV / np.sqrt(R_bohr ** 2 + (rho0[zi] + rho0[zj]) ** 2)
 
     unpolcore = 1e-8 * ((zi.astype(float) ** (1.0 / 3)
                          + zj.astype(float) ** (1.0 / 3)) / R_ang) ** 12
 
     # PWCCT is a function of the element pair, so it tabulates the same way
-    # n_val and gss do above: a handful of entries read by fancy indexing,
+    # n_val and rho0 do above: a handful of entries read by fancy indexing,
     # rather than a dict walk and two list comprehensions over every pair.
     chi_tab = np.zeros((top, top))
     alp_tab = np.zeros((top, top))
@@ -207,7 +214,12 @@ def pm6_pair_repulsion_batch(zi, zj, pair_params, coordI, coordJ, param_dict=Non
     damp = np.where(is_XH,
                     np.exp(-alp * R_ang ** 2),
                     np.exp(-alp * (R_ang + 0.0003 * R_ang ** 6)))
-    expo2 = unpolcore + ZA * ZB * gam * (1.0 + 2.0 * chi * damp)
+    no_pair = np.abs(chi) < 1e-5
+    lanthanide = ((zi > 56) & (zi < 72)) | ((zj > 56) & (zj < 72))
+    scale = np.where(no_pair, 10.0 * np.exp(-np.where(lanthanide, 3.0, 2.18) * R_ang), 2.0 * chi * damp)
+    scale -= np.where(np.minimum(zi, zj) * 100 + np.maximum(zi, zj) == 814,
+                      0.7e-3 * np.exp(-(R_ang - 2.9) ** 2), 0.0)
+    expo2 = unpolcore + ZA * ZB * gam * (1.0 + scale)
     expo2 = np.where((zi == 6) & (zj == 6),
                      expo2 + ZA * ZB * gam * _CC_PAR1 * np.exp(-_CC_PAR2 * R_ang), expo2)
 
@@ -216,7 +228,7 @@ def pm6_pair_repulsion_batch(zi, zj, pair_params, coordI, coordJ, param_dict=Non
     r = R_ang[:, None]
     t5 = np.where(KA != 0, KA * np.exp(-LA * (r - MA) ** 2), 0.0).sum(axis=1)
     t6 = np.where(KB != 0, KB * np.exp(-LB * (r - MB) ** 2), 0.0).sum(axis=1)
-    return expo2 + (ZA * ZB / R_ang) * (t5 + t6)
+    return expo2 + (ZA * ZB / R_ang) * (t5 + t6) * np.where(no_pair, 2.0, 1.0)
 
 
 # MOPAC applies a flat +12 kcal/mol per C≡C to the heat of formation, and it is

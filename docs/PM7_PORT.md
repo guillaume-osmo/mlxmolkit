@@ -2,7 +2,7 @@
 
 PM7 is available through the native scalar SCF, CPU batch, MLX/Metal batch,
 gradient and geometry optimization APIs. Coverage is closed-shell,
-nonperiodic calculations with 40 elements, matching PM6's element set:
+nonperiodic calculations with 40 elements, all of which PM6 has too:
 H, Li, Be, B, C, N, O, F, Na, Mg, Al, Si, P, S, Cl, K, Ca, Sc, Ti, V,
 Cr, Mn, Fe, Co, Ni, Cu, Zn, Ga, Ge, As, Se, Br, Rb, Sr, Cd, In, Sn, Sb, Te, I.
 The basis and valence populations come from PM7/MOPAC; Zn and Cd each use two

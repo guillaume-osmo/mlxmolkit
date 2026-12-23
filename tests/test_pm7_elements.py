@@ -19,7 +19,7 @@ RECORDS = json.loads((DATA/'pm7_element_integrals.json').read_text())['records']
 
 def test_pm7_coverage_and_atomic_reference():
     pm7, pm6 = get_params('PM7'), get_params('PM6')
-    assert len(pm7) == 40 and set(pm7) == set(pm6)
+    assert len(pm7) == 40 and set(pm7) < set(pm6)
     assert set(pm7) == set(REFERENCE['elements'])
     for i, z in enumerate(REFERENCE['elements']):
         p = pm7[int(z)]
