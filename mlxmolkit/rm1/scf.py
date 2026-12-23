@@ -789,7 +789,7 @@ def nddo_energy(
         coords: (N, 3) coordinates in Angstrom
         max_iter: max SCF iterations
         conv_tol: density matrix convergence threshold
-        method: 'RM1', 'AM1', 'AM1_STAR', 'PM6_SP', 'PM6_D'
+        method: 'RM1', 'AM1', 'PM3', 'PM6' (alias 'PM6_D'), 'AM1_STAR', 'RM1_STAR'
         molecular_charge: net molecular charge used to set the closed-shell
             electron count.
         native: For ``method='PM6_D'``, force the native mlxmolkit path
@@ -976,7 +976,7 @@ def nddo_energy(
     # (PM6_D previously fell through to the AM1-style term, corrupting the heat-of-formation
     #  by ~11 eV even for CHNO molecules with no d-orbitals — the electronic energy/density
     #  were already correct, only this core-core term was wrong.)
-    if method in ('PM6', 'PM6_SP', 'PM6_D'):
+    if method in ('PM6', 'PM6_D'):
         from .pwcct import pm6_nuclear_repulsion
         E_nuc = pm6_nuclear_repulsion(atoms, coords, PARAMS)
     else:

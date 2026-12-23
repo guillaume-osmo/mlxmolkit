@@ -98,7 +98,7 @@ def _energy_frozen_density(atoms, coords, P, PARAMS, method='RM1', molecular_cha
 
     # Nuclear repulsion — PM6 variants use the PWCCT core-core (must match scf.py so the
     # frozen-density gradient is consistent with the energy it differentiates).
-    if method in ('PM6', 'PM6_SP', 'PM6_D'):
+    if method in ('PM6', 'PM6_D'):
         from .pwcct import pm6_nuclear_repulsion
         E_nuc = pm6_nuclear_repulsion(atoms, coords, PARAMS)
     else:

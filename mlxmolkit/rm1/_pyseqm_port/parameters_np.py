@@ -74,7 +74,7 @@ def PWCCT(
     q = torch.zeros((m + 1, m + 1))
     p = torch.zeros((m + 1, m + 1))
 
-    if method == "PM6" or method == "PM6_SP":
+    if method == "PM6":
         fo = root_dir + "PWCCT_" + method + "_MOPAC.csv"
         f = open(fo)
         for l in f:

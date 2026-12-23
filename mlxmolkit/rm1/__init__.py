@@ -11,8 +11,8 @@ SCF
     nddo_energy(atoms, coords, method='RM1') -> dict
         Single-molecule SCF. Returns electronic + nuclear + heat-of-formation
         energies plus the converged density. Methods: 'RM1', 'AM1', 'PM3',
-        'PM6_SP' (sp-only), 'PM6_D' (full d-orbital, requires the vendored
-        NumPy PYSEQM port — no external dep).
+        'PM6' (full d-orbital, through the vendored NumPy PYSEQM port — no
+        external dep; 'PM6_D' is an alias), 'AM1_STAR', 'RM1_STAR'.
         Tests: tests/test_rm1_scf.py, tests/test_pm6_d_native.py
 
     nddo_energy_batch(atoms_list, coords_list, method='RM1') -> list[dict]
