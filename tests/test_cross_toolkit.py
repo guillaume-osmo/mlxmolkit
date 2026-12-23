@@ -5,17 +5,28 @@ external check is a code with a separate implementation. PYSEQM (lanl/PYSEQM, th
 PyTorch NDDO engine) is used here when importable; the full 4-engine matrix
 (+ SCINE Sparrow via its own conda env) lives in tools/compare_cross_toolkit.py.
 
-Skips cleanly when PYSEQM is not on the path, so this never breaks CI.
+PYSEQM is taken from the environment, from $PYSEQM_PATH, or from a checkout in
+~/Github/PYSEQM or ~/Github/pyseqm_ref. Without any of these the tests skip, so this
+never breaks CI.
 """
 from __future__ import annotations
 
+import importlib.util
+import os
 import pathlib
+import sys
 
 import numpy as np
 import pytest
 
 from mlxmolkit.rm1 import nddo_energy
 
+if importlib.util.find_spec("seqm") is None:
+    _github = pathlib.Path.home() / "Github"
+    for _path in (os.environ.get("PYSEQM_PATH"), _github / "PYSEQM", _github / "pyseqm_ref"):
+        if _path and (pathlib.Path(_path) / "seqm").is_dir():
+            sys.path.append(str(_path))
+            break
 seqm = pytest.importorskip("seqm", reason="PYSEQM not installed")
 
 _ns: dict = {}
@@ -33,9 +44,18 @@ HF_TOL_KCAL = 0.1   # we should reproduce our own parameter source to well under
 EV_PER_KCAL = 23.060547830619026
 
 
+@pytest.fixture(autouse=True)
+def _float64():
+    """PYSEQM needs float64 defaults; put torch back afterwards for the other tests."""
+    import torch
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    yield
+    torch.set_default_dtype(previous)
+
+
 def _pyseqm(atoms, coords):
     import torch
-    torch.set_default_dtype(torch.float64)
     from seqm.seqm_functions.constants import Constants
     from seqm.Molecule import Molecule
     from seqm.ElectronicStructure import Electronic_Structure
