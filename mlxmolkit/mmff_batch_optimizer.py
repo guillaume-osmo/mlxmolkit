@@ -33,7 +33,7 @@ from rdkit.Chem import AllChem, rdDistGeom, rdForceFieldHelpers
 from mlxmolkit.bfgs_metal import (
     FUNCTOL, MOVETOL, TOLX, EPS_HESSIAN,
     MAX_LINE_SEARCH_ITERS, MAX_STEP_FACTOR,
-    BfgsResult, _lbfgs_direction, _scale_grad_nvmolkit,
+    DEFAULT_MAX_ITERS, BfgsResult, _lbfgs_direction, _scale_grad_nvmolkit,
 )
 
 
@@ -106,16 +106,10 @@ def _cubic_backtrack(
 def mmff_optimize_batch(
     mol: Chem.Mol,
     conf_ids: Optional[list[int]] = None,
-    # 1000, not 200. This loop early-exits per conformer on grad_tol, so the
-    # cap is a bound and not a cost: measured 56.8 / 55.2 / 55.0 / 52.8 ms at
-    # 200 / 500 / 1000 / 2000 on five molecules that all converge under 100
-    # iterations. At 200 a drug-like set converged 0/9 conformers, at 500 6/9,
-    # at 1000 9/9 — so the old default was reporting non-convergence that the
-    # optimizer would have reached for free. See #29.
-    max_iters: int = 1000,
+    max_iters: Optional[int] = None,
     grad_tol: float = 1e-4,
     method: str = "lbfgs",
-    m: int = 10,
+    m: int = 30,
     scale_grads: bool = True,
     n_threads: int = 0,
 ) -> BatchMMFFResult:
@@ -130,7 +124,7 @@ def mmff_optimize_batch(
     Args:
         mol: RDKit molecule with conformers embedded.
         conf_ids: which conformers to optimize (default: all).
-        max_iters: maximum optimizer iterations.
+        max_iters: maximum optimizer iterations (default: 3000 for L-BFGS, 1000 for BFGS).
         grad_tol: gradient convergence tolerance.
         method: "lbfgs" (default, faster) or "bfgs".
         m: L-BFGS history size.
@@ -140,6 +134,9 @@ def mmff_optimize_batch(
     Returns:
         BatchMMFFResult with per-conformer energies, positions, convergence.
     """
+    if max_iters is None:
+        max_iters = DEFAULT_MAX_ITERS["lbfgs" if method == "lbfgs" else "bfgs"]
+
     mmff_props = rdForceFieldHelpers.MMFFGetMoleculeProperties(mol)
     if mmff_props is None:
         raise ValueError("Could not compute MMFF properties for molecule")
@@ -348,9 +345,16 @@ def mmff_optimize_batch(
                 continue
 
             # Scale new gradient
+            old_scale = grad_scale_all[k]
             grad_scaled_all[k], grad_scale_all[k] = _scale_grad_nvmolkit(
                 new_grads[k], scale_grads,
             )
+            # Keep the L-BFGS history on one scale, as in lbfgs_minimize.
+            ratio = grad_scale_all[k] / old_scale
+            if method == "lbfgs" and ratio != 1.0:
+                old_grad_scaled[k] *= ratio
+                y_hists[k] = [y * ratio for y in y_hists[k]]
+                rho_hists[k] = [rho / ratio for rho in rho_hists[k]]
 
             # Gradient convergence check
             e_val = mol_energies[k]
@@ -424,10 +428,10 @@ def mmff_optimize_batch(
 
 def mmff_optimize_molecules_batch(
     mols: list[Chem.Mol],
-    max_iters: int = 1000,
+    max_iters: Optional[int] = None,
     grad_tol: float = 1e-4,
     method: str = "lbfgs",
-    m: int = 10,
+    m: int = 30,
     scale_grads: bool = True,
     n_threads: int = 0,
 ) -> list[BatchMMFFResult]:
@@ -440,7 +444,8 @@ def mmff_optimize_molecules_batch(
 
     Args:
         mols: list of RDKit molecules with conformers.
-        max_iters: max optimizer iterations per conformer.
+        max_iters: max optimizer iterations per conformer (default: 3000 for L-BFGS,
+            1000 for BFGS).
         grad_tol: gradient tolerance.
         method: "lbfgs" (default) or "bfgs".
         m: L-BFGS history size.
