@@ -22,6 +22,8 @@ from __future__ import annotations
 import math
 import numpy as np
 
+from .params import TRANSITION_METAL_EXPONENTS, d_principal_qn, is_transition_metal, principal_qn
+from .two_center_integrals import _compute_multipole_params
 from .w_integrals import slater_condon_parameter as _SC
 
 EV = 27.21
@@ -40,7 +42,7 @@ PM6_TAIL_EXPONENTS = {
     # integral — that was the As/Si/Al/Sb bug (Si zdn=0.71 diffuse vs zeta_d=2.13).
     # This table MUST cover every MAIN-GROUP PM6 d-element (see the coverage
     # guard test in tests/test_semiempirical_mopac_parity.py). Transition metals
-    # (Sc-Cu, Z 21-29) are open-shell and unsupported by this closed-shell SCF.
+    # are read from the CSV into params.TRANSITION_METAL_EXPONENTS.
     13: (4.742341, 4.669626, 7.131138),  # Al
     14: (8.388111, 1.843048, 0.708600),  # Si
     15: (6.04271, 2.37647, 7.14775),   # P
@@ -51,6 +53,13 @@ PM6_TAIL_EXPONENTS = {
     51: (5.993591, 6.145086, 5.704031),  # Sb
     53: (9.13524, 6.88819, 3.79152),   # I
 }
+
+
+def internal_exponents(p) -> tuple[float, float, float]:
+    """Exponents (s, p, d) of the one-center d integrals, not the overlap exponents."""
+    if p.Z in PM6_TAIL_EXPONENTS:
+        return PM6_TAIL_EXPONENTS[p.Z]
+    return TRANSITION_METAL_EXPONENTS.get(p.Z, (p.zeta_s, p.zeta_p, p.zeta_d))
 
 
 def _aijl(z1: float, z2: float, n1: int, n2: int, L: int) -> float:
@@ -125,6 +134,19 @@ def _poij(L: int, D: float, FG: float) -> float:
     return A2 if F1 >= F2 else A1
 
 
+def core_attraction_multipoles(p) -> tuple[float, float, float, float, float]:
+    """(dd, qq, rho0, rho1, rho2) of atom p for the attraction of its electrons to other cores.
+
+    Same as _compute_multipole_params, except that MOPAC (ddpo) solves rho1 and rho2 of a
+    transition metal by the bounded search it uses for the d terms.
+    """
+    dd, qq, rho0, rho1, rho2 = _compute_multipole_params(p)
+    if is_transition_metal(p.Z) and p.n_basis == 9:
+        rho1 = _poij(1, dd, p.hsp)
+        rho2 = _poij(2, qq * math.sqrt(2.0), 0.5 * (p.gpp - p.gp2))
+    return dd, qq, rho0, rho1, rho2
+
+
 def pyseqm_d_params(pA) -> dict:
     """Return PYSEQM-equivalent (dpa, dsa, dda, rho3-6) for a d-orbital atom.
 
@@ -141,30 +163,23 @@ def pyseqm_d_params(pA) -> dict:
     zeta_p = pA.zeta_p
     zeta_d = pA.zeta_d
     # TAIL exponents (for Slater-Condon parameters in _pm6_d_param_from_key)
-    if z in PM6_TAIL_EXPONENTS:
-        zs_tail, zp_tail, zd_tail = PM6_TAIL_EXPONENTS[z]
-    else:
-        # Fall back to main exponents for non-PM6-tail elements
-        zs_tail, zp_tail, zd_tail = zeta_s, zeta_p, zeta_d
-    # Principal quantum number
-    qn0 = 3 if 11 <= z <= 17 else (
-        4 if 30 <= z <= 36 else (
-            5 if 50 <= z <= 56 else 3
-        )
-    )
+    zs_tail, zp_tail, zd_tail = internal_exponents(pA)
+    # Principal quantum numbers of the s/p and of the d shell
+    qn0, qnd = principal_qn(z), d_principal_qn(z)
     g2sd = getattr(pA, "G2SD", 0.0)
 
     # Slater-Condon parameters use TAIL exponents (PYSEQM convention)
-    ds_add = 0.2 * _SC(2, qn0, zs_tail, qn0, zd_tail, qn0, zs_tail, qn0, zd_tail)
-    dp_add = (4.0 / 15.0) * _SC(1, qn0, zp_tail, qn0, zd_tail, qn0, zp_tail, qn0, zd_tail)
-    dd_add = (4.0 / 49.0) * _SC(2, qn0, zd_tail, qn0, zd_tail, qn0, zd_tail, qn0, zd_tail)
-    dd0_add = _SC(0, qn0, zd_tail, qn0, zd_tail, qn0, zd_tail, qn0, zd_tail)
-    dd4 = _SC(4, qn0, zd_tail, qn0, zd_tail, qn0, zd_tail, qn0, zd_tail)
-    dp3 = (27.0 / 245.0) * _SC(3, qn0, zp_tail, qn0, zd_tail, qn0, zp_tail, qn0, zd_tail)
+    ds_add = 0.2 * (g2sd if g2sd > 1e-3 else
+                    _SC(2, qn0, zs_tail, qnd, zd_tail, qn0, zs_tail, qnd, zd_tail))
+    dp_add = (4.0 / 15.0) * _SC(1, qn0, zp_tail, qnd, zd_tail, qn0, zp_tail, qnd, zd_tail)
+    dd_add = (4.0 / 49.0) * _SC(2, qnd, zd_tail, qnd, zd_tail, qnd, zd_tail, qnd, zd_tail)
+    dd0_add = _SC(0, qnd, zd_tail, qnd, zd_tail, qnd, zd_tail, qnd, zd_tail)
+    dd4 = _SC(4, qnd, zd_tail, qnd, zd_tail, qnd, zd_tail, qnd, zd_tail)
+    dp3 = (27.0 / 245.0) * _SC(3, qn0, zp_tail, qnd, zd_tail, qn0, zp_tail, qnd, zd_tail)
     # AIJL uses MAIN exponents
-    aij52 = _aijl(zeta_p, zeta_d, qn0, qn0, 1)
-    aij43 = _aijl(zeta_s, zeta_d, qn0, qn0, 2)
-    aij63 = _aijl(zeta_d, zeta_d, qn0, qn0, 2)
+    aij52 = _aijl(zeta_p, zeta_d, qn0, qnd, 1)
+    aij43 = _aijl(zeta_s, zeta_d, qn0, qnd, 2)
+    aij63 = _aijl(zeta_d, zeta_d, qnd, qnd, 2)
 
     # dp = AIJ52/sqrt(5)
     dp = aij52 / math.sqrt(5.0)

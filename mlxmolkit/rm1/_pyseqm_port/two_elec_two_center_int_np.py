@@ -249,6 +249,11 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
     # and under-populating the d-shell (SiF4 residual). MOPAC's PO3(F)=0.86543 corresponds to the
     # clamped value: POIJ(2, DD3, 0.1)=0.86542. Cl/O/N have gpp>gp2 so hpp==hppd (untouched).
     rho_2d[isX] = POIJ(2,qq[isX]*math.sqrt(2),hpp[isX])
+    # MOPAC (ddpo) also solves the metals' s-p dipole term by POIJ's bounded search. The two
+    # solvers differ when hsp is almost zero (Ru, Rh, Ag, Hf, Ir).
+    rho_1d = rho_1.copy()
+    if mask_a.any():
+        rho_1d[mask_a] = POIJ(1,dd[mask_a],hsp[mask_a])
 
     #print("PRE-ROTATE2:", time.time() - t1)
 
@@ -273,7 +278,8 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
                DS[idxi]*isY[idxi],DS[idxj]*isY[idxj], \
                ##rho_6[idxi],rho_6[idxj], \
                DD[idxi]*isY[idxi],DD[idxj]*isY[idxj], \
-               alpha, themethod,rho_2d[idxi],rho_2d[idxj],rho_core[idxi],rho_core[idxj])
+               alpha, themethod,rho_2d[idxi],rho_2d[idxj],rho_core[idxi],rho_core[idxj],
+               rho1ad=rho_1d[idxi],rho1bd=rho_1d[idxj])
 
     #print("ROTATE:",     time.time() - t1)
 
@@ -289,7 +295,7 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
     return w, e1b, e2a,rho0aTMP,rho0bTMP, riXH, ri
 
 #rotate: rotate the two electron two center integrals from local frame to molecule frame
-def rotate(ni,nj,xij,rij,tore,da,db, qa,qb, dpa, dpb, dsa, dsb, dda, ddb, rho0a,rho0b, rho1a,rho1b, rho2a,rho2b, rho3a,rho3b, rho4a,rho4b, rho5a,rho5b, rho6a,rho6b, diadia, themethod, rho2ad,rho2bd, rho_corea, rho_coreb, cutoff=1.0e10):
+def rotate(ni,nj,xij,rij,tore,da,db, qa,qb, dpa, dpb, dsa, dsb, dda, ddb, rho0a,rho0b, rho1a,rho1b, rho2a,rho2b, rho3a,rho3b, rho4a,rho4b, rho5a,rho5b, rho6a,rho6b, diadia, themethod, rho2ad,rho2bd, rho_corea, rho_coreb, cutoff=1.0e10, rho1ad=None, rho1bd=None):
     """
     rotate the two elecron two center integrals from local frame to molecule frame
     """
@@ -1063,7 +1069,7 @@ def rotate(ni,nj,xij,rij,tore,da,db, qa,qb, dpa, dpb, dsa, dsb, dda, ddb, rho0a,
         riYH, riYX, riYY, coreYH, coreYX, coreYY = \
                 TETCILFDO(ni,nj,rij, tore, \
                 da, db, qa,qb, dpa, dpb, dsa, dsb, dda, ddb, \
-                rho0a,rho0b, rho1a,rho1b, rho2ad,rho2bd, rho3a,rho3b, rho4a,rho4b, rho5a,rho5b, rho6a,rho6b, diadia, themethod, \
+                rho0a,rho0b, rho1ad,rho1bd, rho2ad,rho2bd, rho3a,rho3b, rho4a,rho4b, rho5a,rho5b, rho6a,rho6b, diadia, themethod, \
                   dRotationMatrix,ri,riXH,rho_corea,rho_coreb, riXHPM6,riPM6a, riPM6b)
 
 

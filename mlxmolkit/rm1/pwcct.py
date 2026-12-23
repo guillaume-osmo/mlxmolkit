@@ -15,7 +15,13 @@ where gam = EV / sqrt(R_bohr² + (rho0_A + rho0_B)²)
       f(R) = R_ang^2                  (C-H, N-H, O-H special)
 
 Special cases:
-  C-C: extra 9.28 * exp(-5.98 * R_ang) * Z_A*Z_B*gam term
+  C-C: extra 9.278465 * exp(-5.983752 * R_ang) * Z_A*Z_B*gam term
+  Si-O: extra -0.0007 * exp(-(R_ang - 2.9)^2) * Z_A*Z_B*gam term
+  pairs without parameters: chi term replaced by 10 * exp(-2.18 * R_ang)
+                            (exp(-3 * R_ang) if one atom is La-Lu)
+
+Checked against OpenMOPAC src/integrals/ccrep.F90. rho0 is the additive term of the core,
+which differs from the one of the electrons for Sc, Fe, Ni, Y, La and Lu.
 """
 from __future__ import annotations
 
@@ -86,8 +92,8 @@ def pm6_nuclear_repulsion(
             ZB = float(pB.n_valence)
 
             # (ss|ss) = gam
-            rho0A = 0.5 * EV / pA.gss if pA.gss > 0 else 0.0
-            rho0B = 0.5 * EV / pB.gss if pB.gss > 0 else 0.0
+            rho0A = pA.rho_core or (0.5 * EV / pA.gss if pA.gss > 0 else 0.0)
+            rho0B = pB.rho_core or (0.5 * EV / pB.gss if pB.gss > 0 else 0.0)
             gam = EV / np.sqrt(R_bohr ** 2 + (rho0A + rho0B) ** 2)
 
             # Unpolarized core-core
@@ -104,7 +110,10 @@ def pm6_nuclear_repulsion(
             # C-C special case
             is_CC = (atoms[i] == 6) and (atoms[j] == 6)
 
-            if is_XH:
+            if abs(chi) < 1e-5:
+                decay = 3.0 if any(56 < z < 72 for z in (atoms[i], atoms[j])) else 2.18
+                expo2 = unpolcore + ZA * ZB * gam * (1.0 + 10.0 * math.exp(-decay * R_ang))
+            elif is_XH:
                 expo2 = (unpolcore
                          + ZA * ZB * gam
                          * (1.0 + 2.0 * chi * math.exp(-alp * R_ang ** 2)))
@@ -115,7 +124,10 @@ def pm6_nuclear_repulsion(
 
             # C-C extra term
             if is_CC:
-                expo2 += ZA * ZB * gam * 9.28 * math.exp(-5.98 * R_ang)
+                expo2 += ZA * ZB * gam * 9.278465 * math.exp(-5.983752 * R_ang)
+            # Weak long-range Si-O term
+            if {atoms[i], atoms[j]} == {8, 14}:
+                expo2 -= ZA * ZB * gam * 0.7e-3 * math.exp(-(R_ang - 2.9) ** 2)
 
             # Gaussian corrections (same as AM1-style)
             t4 = ZA * ZB / R_ang
@@ -124,6 +136,7 @@ def pm6_nuclear_repulsion(
             t6 = sum(pB.gauss_K[k] * math.exp(-pB.gauss_L[k] * (R_ang - pB.gauss_M[k]) ** 2)
                      for k in range(4) if pB.gauss_K[k] != 0)
 
-            E_nuc += expo2 + t4 * (t5 + t6)
+            # MOPAC adds this term twice for a pair without parameters
+            E_nuc += expo2 + t4 * (t5 + t6) * (2.0 if abs(chi) < 1e-5 else 1.0)
 
     return E_nuc

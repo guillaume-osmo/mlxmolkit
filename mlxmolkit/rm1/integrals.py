@@ -266,6 +266,10 @@ def compute_nuclear_repulsion(
     """
     if param_dict is None:
         param_dict = RM1_PARAMS
+    from .pm6_params import PM6_FULL_PARAMS
+    if param_dict is PM6_FULL_PARAMS:
+        from .pwcct import pm6_nuclear_repulsion
+        return pm6_nuclear_repulsion(atoms, coords, param_dict)
     n_atoms = len(atoms)
     params = [param_dict[z] for z in atoms]
     E_nuc = 0.0

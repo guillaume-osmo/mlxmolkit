@@ -12,7 +12,7 @@ import math
 import numpy as np
 from .w_integrals import slater_condon_parameter
 from .two_center_integrals import _compute_multipole_params, EV
-from .params import principal_qn
+from .params import d_principal_qn, principal_qn
 
 
 def _aijl(Z1: float, Z2: float, N1: int, N2: int, L: int) -> float:
@@ -73,8 +73,7 @@ def _poij_scalar(L: int, D: float, FG: float) -> float:
 def compute_d_charge_separations(p) -> dict:
     """Compute d-orbital charge separations and additive terms for one atom.
 
-    For PM6 main-group (category B): Z in (13-17, 33-35, 51-53)
-    qn_d = qn_sp (same principal quantum number)
+    Main-group d orbitals share the s/p quantum number; transition metals use the shell below.
 
     Returns dict with: dp, ds, dd0, dorbdorb (charge separations)
                        rho3(=DD0), rho4(=DP), rho5(=DS), rho6(=DD)
@@ -86,8 +85,7 @@ def compute_d_charge_separations(p) -> dict:
     SC = slater_condon_parameter
     # PYSEQM convention: row of the periodic table (3 for S/Cl, 4 for Br, 5 for I)
     qn = principal_qn(p.Z)
-    # For PM6 category B (main-group with d): qn_d = qn_sp
-    qn_d = qn
+    qn_d = d_principal_qn(p.Z)
 
     zs = p.zeta_s
     zp = p.zeta_p

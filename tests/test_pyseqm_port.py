@@ -43,7 +43,9 @@ PYSEQM_RI_SC_181 = np.array([
 PYSEQM_W0000_SC_181 = 6.4190601117  # (s_S s_S | s_C s_C)
 PYSEQM_W0133_SC_181 = 1.5191410329  # (s_S p_x_S | p_z_C p_z_C) — canary
 PYSEQM_W4400_SC_181 = 7.3996011663  # (d_z2_S d_z2_S | s_C s_C)
-PYSEQM_W4433_SC_181 = 7.1276100208  # (d_z2_S d_z2_S | p_z_C p_z_C)
+# Along x this element mixes in the z2 * (x2-y2) quadrupole, whose sign is wrong in PYSEQM
+# (7.1276100208). The corrected value gives MOPAC's charges and heats.
+PYSEQM_W4433_SC_181 = 7.1064518935  # (d_x2-y2_S d_x2-y2_S | p_z_C p_z_C)
 PYSEQM_W1000_SC_181 = 1.7176904473  # (p_x_S s_S | s_C s_C) — was 0 before fix
 PYSEQM_W4000_SC_181 = 0.0437972432  # (d_z2_S s_S | s_C s_C)
 

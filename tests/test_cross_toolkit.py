@@ -82,7 +82,12 @@ def test_charges_match_pyseqm(name):
     assert dq <= CHARGE_TOL, f"{name}: mlxmolkit vs PYSEQM max|dq|={dq:.4f} e"
 
 
-@pytest.mark.parametrize("name", CASES)
+# PYSEQM has a wrong sign in the z2 * (x2-y2) integrals between a d atom and an sp atom. It moves
+# these two heats 0.11 and 0.21 kcal/mol away from MOPAC. We match MOPAC (next test).
+PYSEQM_SIGN_ERROR = {"thiophene", "chlorobenzene"}
+
+
+@pytest.mark.parametrize("name", [c for c in CASES if c not in PYSEQM_SIGN_ERROR])
 def test_heat_of_formation_matches_pyseqm(name):
     ref = MOPAC_REF[name]
     ours = nddo_energy(ref["atoms"], np.array(ref["coords"]), method="PM6_D")["heat_of_formation_kcal"]
@@ -90,3 +95,11 @@ def test_heat_of_formation_matches_pyseqm(name):
     assert abs(ours - theirs) <= HF_TOL_KCAL, (
         f"{name}: mlxmolkit Hf={ours:+.3f} vs PYSEQM {theirs:+.3f} (d={ours-theirs:+.3f} kcal/mol)"
     )
+
+
+@pytest.mark.parametrize("name,mopac", [("thiophene", 31.9704), ("chlorobenzene", 13.9751)])
+def test_heat_of_formation_matches_mopac_where_pyseqm_does_not(name, mopac):
+    """MOPAC v23.2.5 with OLDFPC, the physical constants PYSEQM and mlxmolkit use."""
+    ref = MOPAC_REF[name]
+    ours = nddo_energy(ref["atoms"], np.array(ref["coords"]), method="PM6_D")["heat_of_formation_kcal"]
+    assert ours == pytest.approx(mopac, abs=0.02)

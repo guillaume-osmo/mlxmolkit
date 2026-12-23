@@ -22,7 +22,9 @@ from __future__ import annotations
 import mlx.core as mx
 import numpy as np
 import os
-from .params import RM1_PARAMS, ElementParams, EV_TO_KCAL, ANG_TO_BOHR
+from dataclasses import replace
+from .params import (RM1_PARAMS, ElementParams, EV_TO_KCAL, ANG_TO_BOHR, heat_of_formation_ev,
+                     is_transition_metal)
 from .methods import get_params, METHOD_PARAMS
 from .integrals import (
     compute_one_center_integrals,
@@ -302,6 +304,33 @@ def _overlap_ss(zA: float, zB: float, R_bohr: float, nA: int, nB: int) -> float:
     return np.exp(-rho)  # fallback
 
 
+def _bare_core(p: ElementParams) -> ElementParams:
+    """Atom p as other atoms' electrons see its core.
+
+    Some transition metals have a separate additive term for the core. An s-only atom with
+    that term gives the same attraction integrals.
+    """
+    if p.rho_core <= 0.0:
+        return p
+    return replace(p, n_basis=1, gss=0.5 * EV / p.rho_core)
+
+
+def _neutral_atom_occupation(p: ElementParams) -> np.ndarray:
+    """Electrons per orbital of the starting density (MOPAC moldat): neutral, spherical atoms."""
+    occupation = np.zeros(p.n_basis)
+    if p.n_basis == 9 and is_transition_metal(p.Z):
+        # s first, then the d shell, then whatever is left in p
+        n_s = min(p.n_valence, 2)
+        n_d = min(p.n_valence - n_s, 10)
+        occupation[0] = n_s
+        occupation[1:4] = (p.n_valence - n_s - n_d) / 3.0
+        occupation[4:9] = n_d / 5.0
+    else:
+        n_sp = min(p.n_basis, 4)
+        occupation[:n_sp] = p.n_valence / n_sp
+    return occupation
+
+
 def _build_core_hamiltonian(atoms, coords, info):
     """Build core Hamiltonian H_core."""
     n_basis = info['n_basis']
@@ -370,7 +399,7 @@ def _build_core_hamiltonian(atoms, coords, info):
             if i == j:
                 continue
             _, e1b_ij, _ = rotate_integrals_to_molecular_frame(
-                params[i], params[j], coords[i], coords[j],
+                params[i], _bare_core(params[j]), coords[i], coords[j],
             )
             # e1b is (min(nA,4), min(nA,4)) — only sp block
             nA_sp = min(params[i].n_basis, 4)
@@ -466,16 +495,11 @@ def _build_fock(H, P, info, atoms, coords):
             # Uses TAIL exponents (PM6_TAIL_EXPONENTS) — the PYSEQM
             # convention for d-orbital atoms. No PyTorch dependency.
             from .fock_d import fock_d_one_center, TRIL_I, TRIL_J
-            from .tetci_multipole_pyseqm import PM6_TAIL_EXPONENTS
+            from .tetci_multipole_pyseqm import internal_exponents
             from .w_integrals import compute_w_integrals
-            from .params import principal_qn
-            qn_sp = principal_qn(p.Z)
-            if p.Z in PM6_TAIL_EXPONENTS:
-                zs_t, zp_t, zd_t = PM6_TAIL_EXPONENTS[p.Z]
-            else:
-                zs_t, zp_t, zd_t = p.zeta_s, p.zeta_p, p.zeta_d
+            from .params import d_principal_qn, principal_qn
             W = compute_w_integrals(
-                zs_t, zp_t, zd_t, qn_sp, qn_sp,
+                *internal_exponents(p), principal_qn(p.Z), d_principal_qn(p.Z),
                 getattr(p, 'F0SD', 0.0), getattr(p, 'G2SD', 0.0),
             )
             # W integrals: ADDITIVE d-orbital contribution on top of sp formulas
@@ -851,9 +875,11 @@ def nddo_energy(
     P = np.zeros((n_basis, n_basis))
     for i, p in enumerate(params):
         sA = starts_per_atom[i]
-        n_sp = min(p.n_basis, 4)
-        for k in range(n_sp):
-            P[sA + k, sA + k] = p.n_valence / n_sp
+        for k, occupation in enumerate(_neutral_atom_occupation(p)):
+            P[sA + k, sA + k] = occupation
+    if any(is_transition_metal(z) for z in atoms):
+        # MOPAC spreads the charge of an ion over all orbitals of the start
+        P -= np.eye(n_basis) * molecular_charge / n_basis
 
     # Prepare Metal Fock kernel inputs (precompute once)
     if use_metal:
@@ -875,112 +901,135 @@ def nddo_energy(
             )
         return _build_fock(H, P, info, atoms, coords)
 
-    # DIIS (Direct Inversion in the Iterative Subspace) storage
-    diis_max = 6
-    diis_F_list = []  # stored Fock matrices
-    diis_e_list = []  # stored error vectors (FPS - SPF)
+    def _converge(P):
+        """Run the SCF from density P. Returns (energy, P, F, eigenvalues, converged, iterations)."""
+        # DIIS (Direct Inversion in the Iterative Subspace) storage
+        diis_max = 6
+        diis_F_list = []  # stored Fock matrices
+        diis_e_list = []  # stored error vectors (FPS - SPF)
 
-    # SCF loop
-    converged = False
-    for iteration in range(max_iter):
-        # Build Fock matrix
+        # SCF loop
+        converged = False
+        delta = 1.0
+        for iteration in range(max_iter):
+            # Build Fock matrix
+            F = _fock(H, P)
+
+            # DIIS extrapolation (after first few iterations)
+            if iteration >= 2:
+                # Error vector: e = F @ P - P @ F (commutator, should be zero at convergence)
+                e = F @ P - P @ F
+                diis_F_list.append(F.copy())
+                diis_e_list.append(e.copy())
+
+                # Keep only last diis_max entries
+                if len(diis_F_list) > diis_max:
+                    diis_F_list.pop(0)
+                    diis_e_list.pop(0)
+
+                nd = len(diis_F_list)
+                if nd >= 2:
+                    # Build DIIS B matrix: B[i,j] = Tr(e_i @ e_j)
+                    B = np.zeros((nd + 1, nd + 1))
+                    for i in range(nd):
+                        for j in range(nd):
+                            B[i, j] = np.sum(diis_e_list[i] * diis_e_list[j])
+                    B[nd, :nd] = -1.0
+                    B[:nd, nd] = -1.0
+                    B[nd, nd] = 0.0
+
+                    rhs = np.zeros(nd + 1)
+                    rhs[nd] = -1.0
+
+                    try:
+                        coeffs = np.linalg.solve(B, rhs)
+                        F = sum(coeffs[i] * diis_F_list[i] for i in range(nd))
+                    except np.linalg.LinAlgError:
+                        pass  # fall back to un-extrapolated F
+
+            # Level shifting for d-orbital convergence
+            # Add shift to virtual orbitals to prevent oscillation
+            has_d = any(p.n_basis > 4 for p in params)
+            _delta = delta if iteration > 0 else 1.0
+            if has_d and iteration < 100 and _delta > 0.001:
+                level_shift = 5.0  # stronger level shift for d-orbital atoms
+            else:
+                level_shift = 0.0
+
+            # Diagonalize
+            eigenvalues, C = np.linalg.eigh(F)
+
+            # Apply level shift to virtual orbitals (helps d-orbital convergence)
+            if level_shift > 0 and n_occ < n_basis:
+                for k in range(n_occ, n_basis):
+                    eigenvalues[k] += level_shift
+                # Rebuild F with shifted eigenvalues
+                F_shifted = C @ np.diag(eigenvalues) @ C.T
+                eigenvalues, C = np.linalg.eigh(F_shifted)
+
+            # Build new density matrix
+            P_new = np.zeros((n_basis, n_basis))
+            for k in range(n_occ):
+                P_new += 2.0 * np.outer(C[:, k], C[:, k])
+
+            # Check convergence
+            delta = np.sqrt(np.mean((P_new - P) ** 2))
+            if verbose:
+                E_elec = 0.5 * np.sum(P_new * (H + F))
+                print(f"  iter {iteration:3d}: dP={delta:.2e}, E_elec={E_elec:.6f} eV")
+
+            if delta < conv_tol:
+                converged = True
+                P = P_new
+                break
+
+            # Adaptive density mixing — always mix, stronger damping for d-orbitals
+            has_d = any(p.n_basis > 4 for p in params)
+            if iteration < 3:
+                mix = 0.3 if has_d else 0.5
+            elif delta > 0.1:
+                mix = 0.05 if has_d else 0.4  # heavy damping for d-orbital atoms
+            elif delta > 0.01:
+                mix = 0.5
+            else:
+                mix = 0.8  # light damping near convergence
+            P = mix * P_new + (1.0 - mix) * P
+
+        # Fock matrix and electronic energy of the final density
         F = _fock(H, P)
+        return 0.5 * np.sum(P * (H + F)), P, F, eigenvalues, converged, iteration + 1
 
-        # DIIS extrapolation (after first few iterations)
-        if iteration >= 2:
-            # Error vector: e = F @ P - P @ F (commutator, should be zero at convergence)
-            e = F @ P - P @ F
-            diis_F_list.append(F.copy())
-            diis_e_list.append(e.copy())
+    runs = [_converge(P)]
+    if any(is_transition_metal(z) for z in atoms):
+        # The partly filled d shell gives several self-consistent states, and the neutral-atom
+        # start often ends in an excited one. Try a second start, then leave saddle points.
+        from .scf_stability import annealed_density, lower_density
 
-            # Keep only last diis_max entries
-            if len(diis_F_list) > diis_max:
-                diis_F_list.pop(0)
-                diis_e_list.pop(0)
+        def fock(P):
+            return _fock(H, P)
 
-            nd = len(diis_F_list)
-            if nd >= 2:
-                # Build DIIS B matrix: B[i,j] = Tr(e_i @ e_j)
-                B = np.zeros((nd + 1, nd + 1))
-                for i in range(nd):
-                    for j in range(nd):
-                        B[i, j] = np.sum(diis_e_list[i] * diis_e_list[j])
-                B[nd, :nd] = -1.0
-                B[:nd, nd] = -1.0
-                B[nd, nd] = 0.0
+        def rank(run):
+            return not run[4], run[0]       # converged first, then lowest energy
 
-                rhs = np.zeros(nd + 1)
-                rhs[nd] = -1.0
-
-                try:
-                    coeffs = np.linalg.solve(B, rhs)
-                    F = sum(coeffs[i] * diis_F_list[i] for i in range(nd))
-                except np.linalg.LinAlgError:
-                    pass  # fall back to un-extrapolated F
-
-        # Level shifting for d-orbital convergence
-        # Add shift to virtual orbitals to prevent oscillation
-        has_d = any(p.n_basis > 4 for p in params)
-        _delta = delta if iteration > 0 else 1.0
-        if has_d and iteration < 100 and _delta > 0.001:
-            level_shift = 5.0  # stronger level shift for d-orbital atoms
-        else:
-            level_shift = 0.0
-
-        # Diagonalize
-        eigenvalues, C = np.linalg.eigh(F)
-
-        # Apply level shift to virtual orbitals (helps d-orbital convergence)
-        if level_shift > 0 and n_occ < n_basis:
-            for k in range(n_occ, n_basis):
-                eigenvalues[k] += level_shift
-            # Rebuild F with shifted eigenvalues
-            F_shifted = C @ np.diag(eigenvalues) @ C.T
-            eigenvalues, C = np.linalg.eigh(F_shifted)
-
-        # Build new density matrix
-        P_new = np.zeros((n_basis, n_basis))
-        for k in range(n_occ):
-            P_new += 2.0 * np.outer(C[:, k], C[:, k])
-
-        # Check convergence
-        delta = np.sqrt(np.mean((P_new - P) ** 2))
-        if verbose:
-            E_elec = 0.5 * np.sum(P_new * (H + F))
-            print(f"  iter {iteration:3d}: dP={delta:.2e}, E_elec={E_elec:.6f} eV")
-
-        if delta < conv_tol:
-            converged = True
-            P = P_new
-            break
-
-        # Adaptive density mixing — always mix, stronger damping for d-orbitals
-        has_d = any(p.n_basis > 4 for p in params)
-        if iteration < 3:
-            mix = 0.3 if has_d else 0.5
-        elif delta > 0.1:
-            mix = 0.05 if has_d else 0.4  # heavy damping for d-orbital atoms
-        elif delta > 0.01:
-            mix = 0.5
-        else:
-            mix = 0.8  # light damping near convergence
-        P = mix * P_new + (1.0 - mix) * P
-
-    # Final Fock with converged density
-    F = _fock(H, P)
-
-    # Electronic energy
-    E_elec = 0.5 * np.sum(P * (H + F))
+        runs.append(_converge(annealed_density(fock, P, n_occ)))
+        best = min(runs, key=rank)
+        for _ in range(6):
+            lower = lower_density(fock, lambda P: _fock(np.zeros_like(H), P), best[1], n_occ)
+            if lower is None:
+                break
+            trial = _converge(lower)
+            if rank(trial) >= rank(best) or (best[4] and trial[0] > best[0] - 1e-6):
+                break
+            best = trial
+        runs = [best]
+    E_elec, P, F, eigenvalues, converged, n_iter = runs[0]
 
     # Nuclear repulsion — ALL PM6 variants use the PM6 PWCCT core-core; others AM1-style.
     # (PM6_D previously fell through to the AM1-style term, corrupting the heat-of-formation
     #  by ~11 eV even for CHNO molecules with no d-orbitals — the electronic energy/density
     #  were already correct, only this core-core term was wrong.)
-    if method in ('PM6', 'PM6_D'):
-        from .pwcct import pm6_nuclear_repulsion
-        E_nuc = pm6_nuclear_repulsion(atoms, coords, PARAMS)
-    else:
-        E_nuc = compute_nuclear_repulsion(atoms, coords, param_dict=PARAMS)
+    # compute_nuclear_repulsion picks the term from the parameter table.
+    E_nuc = compute_nuclear_repulsion(atoms, coords, param_dict=PARAMS)
 
     # Total energy
     E_total = E_elec + E_nuc
@@ -988,11 +1037,7 @@ def nddo_energy(
     # Heat of formation:
     # ΔHf = E_total - Σ Eisol(atom) + Σ eheat(atom)
     # Eisol computed using PYSEQM/MOPAC coefficients (in params.py)
-    E_isol_total = sum(PARAMS[z].eisol for z in atoms)
-    eheat_total = sum(PARAMS[z].eheat for z in atoms)
-
-    E_binding_eV = E_total - E_isol_total
-    E_hof_eV = E_binding_eV + eheat_total / EV_TO_KCAL
+    E_hof_eV = heat_of_formation_ev(E_total, atoms, coords, PARAMS, method)
 
     # Mulliken partial charges (NDDO/ZDO): q_A = Z_valence(A) - Σ_{μ∈A} P_μμ.
     # Returned by default so the toolkit is drop-in usable like OpenMOPAC (which prints
@@ -1015,7 +1060,7 @@ def nddo_energy(
         'heat_of_formation_kcal': E_hof_eV * EV_TO_KCAL,
         'charges': charges,
         'converged': converged,
-        'n_iter': iteration + 1,
+        'n_iter': n_iter,
         'eigenvalues': eigenvalues,
         'density': P,
         'n_basis': n_basis,
@@ -1023,6 +1068,29 @@ def nddo_energy(
         'molecular_charge': float(molecular_charge),
         'n_electrons': int(info['n_elec']),
     }
+
+
+def _solve_d_orbital_molecules_singly(molecules, params, solve_batch, molecular_charges, **options):
+    """Results of a batch in which some molecules have d orbitals, or None if none has.
+
+    The batch kernels cover s and p orbitals only, so molecules with d orbitals go through
+    nddo_energy one by one and the others stay in the batch.
+    """
+    has_d = [any(params[z].n_basis > 4 for z in atoms) for atoms, _ in molecules]
+    if not any(has_d):
+        return None
+    charges = [0.0] * len(molecules) if molecular_charges is None else list(molecular_charges)
+    if len(charges) != len(molecules):
+        raise ValueError("molecular_charges must match the number of molecules")
+    results = [
+        nddo_energy(atoms, coords, molecular_charge=charge, **options) if d else None
+        for (atoms, coords), charge, d in zip(molecules, charges, has_d)
+    ]
+    rest = [i for i, d in enumerate(has_d) if not d]
+    if rest:
+        for i, result in zip(rest, solve_batch([molecules[i] for i in rest], [charges[i] for i in rest])):
+            results[i] = result
+    return results
 
 
 def nddo_energy_batch(
@@ -1061,6 +1129,15 @@ def nddo_energy_batch(
     N = len(molecules)
     if N == 0:
         return []
+
+    split = _solve_d_orbital_molecules_singly(
+        molecules, PARAMS,
+        lambda rest, charges: nddo_energy_batch(rest, max_iter, conv_tol, use_metal, verbose, method,
+                                                charges, density_solver),
+        molecular_charges, max_iter=max_iter, conv_tol=conv_tol, method=method,
+    )
+    if split is not None:
+        return split
 
     if use_metal:
         try:
@@ -1247,10 +1324,7 @@ def nddo_energy_batch(
         E_total = E_elec + E_nuc
 
         # Heat of formation
-        E_isol = sum(PARAMS[z].eisol for z in atoms)
-        eheat = sum(PARAMS[z].eheat for z in atoms)
-        E_binding = E_total - E_isol
-        E_hof = E_binding + eheat / EV_TO_KCAL
+        E_hof = heat_of_formation_ev(E_total, atoms, batch.coords_list[mol_idx], PARAMS, method)
 
         # Eigenvalues
         eigvals, _ = np.linalg.eigh(F)
@@ -1341,6 +1415,15 @@ def rm1_energy_batch_mlx(
     N = len(molecules)
     if N == 0:
         return []
+
+    split = _solve_d_orbital_molecules_singly(
+        molecules, PARAMS,
+        lambda rest, charges: rm1_energy_batch_mlx(rest, max_iter, conv_tol, verbose, method,
+                                                   charges, density_solver),
+        molecular_charges, max_iter=max_iter, conv_tol=conv_tol, method=method,
+    )
+    if split is not None:
+        return split
 
     batch = prepare_batch(molecules, param_dict=PARAMS, molecular_charges=molecular_charges)
     MB = batch.max_basis
@@ -1599,10 +1682,7 @@ def rm1_energy_batch_mlx(
         E_elec = float(E_elec_np[mol_idx])
         E_nuc = float(batch.E_nuc[mol_idx])
         E_total = E_elec + E_nuc
-        E_isol = sum(PARAMS[z].eisol for z in atoms)
-        eheat = sum(PARAMS[z].eheat for z in atoms)
-        E_binding = E_total - E_isol
-        E_hof = E_binding + eheat / EV_TO_KCAL
+        E_hof = heat_of_formation_ev(E_total, atoms, batch.coords_list[mol_idx], PARAMS, method)
         # Drop the spurious huge eigenvalues from padding.
         eigvals_active = eigvals_np[mol_idx, :nb]
         charges = np.empty(len(atoms))

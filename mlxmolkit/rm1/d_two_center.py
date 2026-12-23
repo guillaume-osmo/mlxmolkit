@@ -57,7 +57,7 @@ def _tetci_pair_w(p1, p2, coord1, coord2):
     """Compute the per-pair 45x45 packed w tensor via the vendored numpy
     TETCI port (no PYSEQM/torch dependency).
 
-    p1, p2 : ElementParams (any order; TETCI handles internal sorting)
+    p1, p2 : ElementParams (any order; sorted here)
     coord1, coord2 : ndarray (3,) in Angstrom
 
     Returns w[45, 45] in the PYSEQM packed convention, or None on failure.
@@ -66,7 +66,10 @@ def _tetci_pair_w(p1, p2, coord1, coord2):
     from ._pyseqm_port.two_elec_two_center_int_np import two_elec_two_center_int
     from ._pyseqm_port import constants_np
 
-    if p1.Z >= p2.Z:
+    # TETCI adds the d-orbital integrals only if the atom with d orbitals comes first, even
+    # when it is the lighter one (Ge-Cl, Se-S). Two d atoms go heavier first.
+    first_is_p1 = (p1.n_basis, p1.Z) >= (p2.n_basis, p2.Z)
+    if first_is_p1:
         pa, pb, ca, cb = p1, p2, coord1, coord2
     else:
         pa, pb, ca, cb = p2, p1, coord2, coord1
@@ -119,7 +122,7 @@ def _tetci_pair_w(p1, p2, coord1, coord2):
         qn = constants_np.qn_int
         qnD_int = constants_np.qnD_int
         tore = np.array([0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
-                         0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0] + [0.0]*60)
+                         0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0] + [0.0]*88)
     const = FakeConst()
     w, e1b, e2a, _, _, _, _ = two_elec_two_center_int(
         const, idxi, idxj, ni, nj, xij, rij, Z,
@@ -127,7 +130,7 @@ def _tetci_pair_w(p1, p2, coord1, coord2):
         gss, gpp, gp2, hsp, F0SD, G2SD, rho_core, alpha, chi, 'PM6'
     )
     # First pair (the real pair we care about; phantom pairs come after).
-    return w[0], (p1.Z >= p2.Z)
+    return w[0], first_is_p1
 
 
 # Lower-triangle packing for 9x9 — PYSEQM convention (i, j) with i >= j

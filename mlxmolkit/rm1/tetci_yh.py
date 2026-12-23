@@ -20,7 +20,7 @@ from numpy.typing import NDArray
 from .params import ANG_TO_BOHR
 from .rotation_matrix_d import generate_rotation_matrix, rotate_core
 from .two_center_integrals import _compute_multipole_params, two_center_integrals
-from .tetci_multipole_pyseqm import pyseqm_d_params
+from .tetci_multipole_pyseqm import core_attraction_multipoles, pyseqm_d_params
 
 EV = 27.21
 EV1 = EV / 2.0
@@ -192,9 +192,9 @@ def yh_e1b_contribution(
     xij = (np.asarray(coordB) - np.asarray(coordA))[None, :]
     xij = xij / np.linalg.norm(xij)
 
-    # ── sp multipole params for atom A and atom B (H) ────────────────
-    da_A, qa_A, rho0A, rho1A, rho2A = _compute_multipole_params(pA)
-    _, _, rho0B, _, _ = _compute_multipole_params(pB)
+    # ── sp multipole params for atom A, and the core of atom B ───────
+    da_A, qa_A, rho0A, rho1A, rho2A = core_attraction_multipoles(pA)
+    rho0B = pB.rho_core if pB.rho_core > 0.0 else 0.5 * EV / pB.gss
     # d-orbital params for atom A
     dA = pyseqm_d_params(pA)
     dpA = dA["dp"]
@@ -251,7 +251,11 @@ def yh_e1b_contribution(
     riYH[44] = DDq_Sq + DDQ_Sq * -1.333333  # DxyDxy|SS
 
     # ── XH local-frame integrals for the sp self-attraction part ─────
-    ri_xh, _core_xh, _pair_type = two_center_integrals(pA, pB, R)
+    PPQ_xx = EV1 / np.sqrt(R_bohr ** 2 + (2.0 * qa_A) ** 2 + rhoSPP) - EV1 / np.sqrt(R_bohr ** 2 + rhoSPP)
+    PPQ_zz = (EV2 / np.sqrt((R_bohr - 2.0 * qa_A) ** 2 + rhoSPP)
+              + EV2 / np.sqrt((R_bohr + 2.0 * qa_A) ** 2 + rhoSPP)
+              - EV1 / np.sqrt(R_bohr ** 2 + rhoSPP))
+    ri_xh = [qq, SPUz_Sq, qq + PPQ_zz, qq + PPQ_xx]
     # ri_xh is 4-element vector for XH: [ss|ss, ps|ss, pp_sigma|ss, pp_pi|ss]
     # For PYSEQM coreYHLocal layout (46 slots starting at 0):
     #   slot 0: tore[ni] * riXHPM6[0]  (A's nucleus seen by B = same as ee here)

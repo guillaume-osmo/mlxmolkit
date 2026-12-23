@@ -16,7 +16,8 @@ import numpy as np
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional
-from .params import ElementParams, RM1_PARAMS, _EISOL_COEFFICIENTS, _compute_eisol
+from .params import (ElementParams, RM1_PARAMS, TRANSITION_METAL_EXPONENTS, _compute_eisol,
+                     is_transition_metal, set_atomic_energies)
 
 
 # AM1 parameters from PYSEQM/MOPAC CSV (exact values)
@@ -390,11 +391,13 @@ from .pm6_params import PM6_FULL_PARAMS
 # --- Extend PM6_FULL_PARAMS to the FULL main-group periodic table from the bundled MOPAC CSV (Stewart PM6,
 # via PYSEQM). PM6 uses d-orbitals for Al,Si,P,S,Cl,Sc-Cu,As,Br,Sb,I; the sp-only variant MIS-CHARGES them
 # (e.g. sulfone S, phosphate P under-polarized), so d-PM6 is the ONLY PM6 exposed. Elements already present
-# (energy-calibrated) are kept; new ones are added charge-only (eheat=0 — density charges don't use eheat;
-# heats-of-formation would need the atomic-heat table).
+# are kept; set_atomic_energies() below gives all of them their atomic reference energies. Transition metals
+# (Sc-Cu, Y-Ag, La, Lu-Au) come from OpenMOPAC's PM6 tables. The SCF is closed-shell, so a metal compound
+# with unpaired electrons is treated as its low-spin singlet, or rejected if its electron count is odd.
 _PM6_TORE = {1:1,3:1,4:2,5:3,6:4,7:5,8:6,9:7,11:1,12:2,13:3,14:4,15:5,16:6,17:7,19:1,20:2,21:3,22:4,23:5,
-             24:6,25:7,26:8,27:9,28:10,29:11,30:12,31:3,32:4,33:5,34:6,35:7,37:1,38:2,39:3,40:4,41:5,42:6,
-             43:7,44:8,45:9,46:10,47:11,48:12,49:3,50:4,51:5,52:6,53:7}
+             24:6,25:7,26:8,27:9,28:10,29:11,30:2,31:3,32:4,33:5,34:6,35:7,37:1,38:2,39:3,40:4,41:5,42:6,
+             43:7,44:8,45:9,46:10,47:11,48:2,49:3,50:4,51:5,52:6,53:7,
+             57:3,71:3,72:4,73:5,74:6,75:7,76:8,77:9,78:10,79:11,80:2}
 
 def _sf(row, key):                                          # safe float (blank CSV cell -> 0.0)
     v = row.get(key, "")
@@ -414,9 +417,11 @@ def _augment_pm6_full_from_mopac_csv() -> None:
             if z in PM6_FULL_PARAMS or z not in _PM6_TORE or abs(_sf(row, "U_ss")) < 1e-6:
                 continue   # skip elements PM6 never parameterized (blank/zero U_ss in the CSV)
             has_d = abs(_sf(row, "zeta_d")) > 1e-9
+            if is_transition_metal(z):
+                TRANSITION_METAL_EXPONENTS[z] = tuple(_sf(row, f"{l}_orb_exp_tail") for l in "spd")
             PM6_FULL_PARAMS[z] = ElementParams(
                 Z=z, symbol=row["sym"].strip(), n_basis=(1 if z == 1 else (9 if has_d else 4)),
-                n_valence=_PM6_TORE[z], eheat=0.0,
+                n_valence=_PM6_TORE[z],
                 Uss=_sf(row, "U_ss"), Upp=_sf(row, "U_pp"), Udd=_sf(row, "U_dd"),  # Udd was missing -> As off 0.2e
                 zeta_s=_sf(row, "zeta_s"), zeta_p=_sf(row, "zeta_p"),
                 beta_s=_sf(row, "beta_s"), beta_p=_sf(row, "beta_p"),
@@ -426,16 +431,17 @@ def _augment_pm6_full_from_mopac_csv() -> None:
                 gauss_L=[_sf(row, f"Gaussian{i}_L") for i in (1, 2, 3, 4)],
                 gauss_M=[_sf(row, f"Gaussian{i}_M") for i in (1, 2, 3, 4)],
                 zeta_d=_sf(row, "zeta_d"), beta_d=_sf(row, "beta_d"),
-                F0SD=_sf(row, "F0SD"), G2SD=_sf(row, "G2SD"), has_d=has_d)
+                F0SD=_sf(row, "F0SD"), G2SD=_sf(row, "G2SD"), has_d=has_d, rho_core=_sf(row, "rho_core"))
 
 _augment_pm6_full_from_mopac_csv()
+set_atomic_energies(PM6_FULL_PARAMS)
 
 
 def _augment_pm3_from_mopac_csv() -> None:
     """Extend PM3 to the full main-group set (Z<=53) from the bundled MOPAC CSV. PM3_PARAMS shipped only 10
     elements (values correct, coverage capped — same omission PM6 had). Standard PM3 is sp-only for main group
     (unlike PM6), and mlxmolkit's d-orbital integrals are PM6-specific, so PM3 stays sp-only here (n_basis=4,
-    charge-only eheat=0). Existing 10 kept intact. d-orbital PM3 (Al/Si/Ti/Zn/P/S...) would need the PM6 d path."""
+    as in MOPAC). Existing 10 kept intact. d-orbital PM3 (Al/Si/Ti/Zn/P/S...) would need the PM6 d path."""
     csv_path = Path(__file__).resolve().parent / "data" / "parameters_PM3_MOPAC.csv"
     if not csv_path.exists():
         return
@@ -443,11 +449,11 @@ def _augment_pm3_from_mopac_csv() -> None:
         for raw in csv.DictReader(handle, skipinitialspace=True):
             row = {k.strip(): (v.strip() if v else "") for k, v in raw.items() if k is not None}
             z = int(row["N"].strip())
-            if z in PM3_PARAMS or z not in _PM6_TORE or abs(_sf(row, "U_ss")) < 1e-6:
+            if z in PM3_PARAMS or z not in _PM6_TORE or z > 53 or abs(_sf(row, "U_ss")) < 1e-6:
                 continue   # skip elements PM3 never parameterized (blank/zero U_ss in the CSV)
             PM3_PARAMS[z] = ElementParams(
                 Z=z, symbol=row["sym"].strip(), n_basis=(1 if z == 1 else 4),
-                n_valence=_PM6_TORE[z], eheat=0.0,
+                n_valence=_PM6_TORE[z],
                 Uss=_sf(row, "U_ss"), Upp=_sf(row, "U_pp"),
                 zeta_s=_sf(row, "zeta_s"), zeta_p=_sf(row, "zeta_p"),
                 beta_s=_sf(row, "beta_s"), beta_p=_sf(row, "beta_p"),
@@ -458,6 +464,7 @@ def _augment_pm3_from_mopac_csv() -> None:
                 gauss_M=[_sf(row, f"Gaussian{i}_M") for i in (1, 2, 3, 4)])
 
 _augment_pm3_from_mopac_csv()
+set_atomic_energies(PM3_PARAMS)
 
 
 # Method registry.  d-PM6 is the ONLY PM6 exposed: sp-only mis-charges P/S/halogens (drops their d-orbitals).
@@ -465,7 +472,7 @@ METHOD_PARAMS: Dict[str, Dict[int, ElementParams]] = {
     'RM1': RM1_PARAMS,
     'AM1': AM1_PARAMS,
     'PM3': PM3_PARAMS,
-    'PM6': PM6_FULL_PARAMS,      # full main-group PM6 WITH d-orbitals (Stewart 2007)
+    'PM6': PM6_FULL_PARAMS,      # main group and transition metals, WITH d-orbitals (Stewart 2007)
     'PM6_D': PM6_FULL_PARAMS,    # alias
     'AM1_STAR': AM1_STAR_PARAMS,
     'RM1_STAR': RM1_STAR_PARAMS,

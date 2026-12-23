@@ -19,7 +19,7 @@ entry point is covered by `tests/test_{methods_api,pm6_d_native,pm6_d3h4,pyseqm_
 | RM1 | H, C, N, O, F, P, S, Cl, Br, I | -57.81 | tested |
 | AM1 | H, C, N, O | -59.22 | tested |
 | PM3 | H, C, N, O, F, P, S, Cl, Br, I | -53.19 | tested |
-| PM6 (alias PM6_D) | main group, with d-orbitals for P, S, Cl, Br, I and others | -54.19 | tested against OpenMOPAC |
+| PM6 (alias PM6_D) | main group and transition metals, with d-orbitals | -54.19 | tested against OpenMOPAC |
 | AM1\* / RM1\* | H, C, N, O (\*-variants) | -53.71 / -54.47 | tested |
 | PM6-D3H4 | D3 dispersion + H4 H-bond + HH repulsion | post-SCF correction | tested |
 
