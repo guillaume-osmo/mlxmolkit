@@ -415,9 +415,34 @@ class TestMMFFOptimizer:
         params.randomSeed = 42
         AllChem.EmbedMolecule(mol, params)
 
-        r = mmff_optimize(mol, method="lbfgs", max_iters=200, scale_grads=True)
+        r = mmff_optimize(mol, method="lbfgs", scale_grads=True)
         assert r.converged
         assert r.energy < 20.0
+
+    def test_lbfgs_history_keeps_one_gradient_scale(self, monkeypatch):
+        """Gradient scaling changes between steps; every stored y must follow it."""
+        from mlxmolkit import bfgs_metal
+
+        curvature = np.linspace(50.0, 400.0, 8, dtype=np.float32)
+
+        def energy_grad(x):
+            x = np.array(x)
+            return mx.array([float(0.5 * np.sum(curvature * x * x))]), mx.array(curvature * x)
+
+        spreads, direction = [], bfgs_metal._lbfgs_direction
+
+        def spy(grad, s_hist, y_hist, rho_hist):
+            scales = [y @ (curvature * s) / np.sum((curvature * s) ** 2)
+                      for s, y in zip(s_hist, y_hist)]
+            if len(scales) > 1:
+                spreads.append(max(scales) / min(scales))
+            return direction(grad, s_hist, y_hist, rho_hist)
+
+        monkeypatch.setattr(bfgs_metal, "_lbfgs_direction", spy)
+        result = bfgs_metal.lbfgs_minimize(
+            mx.array(np.full(8, 20.0, dtype=np.float32)), energy_grad, scale_grads=True)
+        assert result.converged
+        assert max(spreads) < 1.01
 
     def test_ibuprofen_mmff(self):
         from rdkit import Chem
@@ -549,12 +574,12 @@ class TestBatchMMFFOptimizer:
             mols.append(mol)
 
         results = mmff_optimize_molecules_batch(
-            mols, method="lbfgs", max_iters=200, n_threads=4,
+            mols, method="lbfgs", n_threads=4,
         )
         assert len(results) == 3
         for r in results:
             assert r.n_conformers == 3
-            assert np.sum(r.converged) >= 2
+            assert np.all(r.converged)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,9 @@ TOLX = 4.0 * 3e-8
 EPS_HESSIAN = 3e-8
 MAX_LINE_SEARCH_ITERS = 100
 MAX_STEP_FACTOR = 100.0
+# Default iteration limits for MMFF. L-BFGS takes more, much cheaper steps than BFGS:
+# up to about 2000 for molecules of 60 to 80 atoms.
+DEFAULT_MAX_ITERS = {"bfgs": 200, "lbfgs": 3000}
 
 # ---------------------------------------------------------------------------
 # Metal kernel sources (JIT)
@@ -768,9 +771,18 @@ def lbfgs_minimize(
         # --- Compute new gradient + scaleGrad ---
         _, grad_raw_new = energy_grad_fn(x)
         mx.eval(grad_raw_new)
+        old_scale = grad_scale
         grad_scaled_np, grad_scale = _scale_grad_nvmolkit(
             np.array(grad_raw_new), scale_grads
         )
+
+        # When the scale changes, bring the old gradients to the new one. Otherwise y mixes
+        # two scales and no longer describes the curvature.
+        ratio = grad_scale / old_scale
+        if ratio != 1.0:
+            dgrad_old_np = dgrad_old_np * ratio
+            y_hist = [y * ratio for y in y_hist]
+            rho_hist = [rho / ratio for rho in rho_hist]
 
         # --- updateDGrad: dGrad = g_new_scaled - g_old_scaled ---
         # Convergence: max(|g_scaled| * max(|x|, 1)) / max(E * gradScale, 1)
