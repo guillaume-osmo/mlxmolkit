@@ -140,8 +140,8 @@ def test_pm6_org_uses_the_r_squared_form_for_x_h():
     got = pm6_org_scale(6, 1, r, chi, alp)
     import math
     base_r2 = 1.0 + 2.0 * chi * math.exp(-alp * r ** 2)
-    steric = 0.01 * 0.97354 * math.exp(-3.16312 * (r - 1.85191) ** 2) \
-        if r - 1.85191 > 0 else 0.01 * 0.97354
+    steric = 0.01 * 0.97353953 * math.exp(-3.16312327 * (r - 1.85191308) ** 2) \
+        if r - 1.85191308 > 0 else 0.01 * 0.97353953
     assert got == pytest.approx(base_r2 + steric, abs=1e-9)
 
 

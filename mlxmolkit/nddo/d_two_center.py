@@ -110,7 +110,8 @@ def _param_fingerprint(p):
     tail = getattr(p, "tail_exponents", None)
     return (float(p.zeta_s), float(p.zeta_p), float(getattr(p, "zeta_d", 0.0)),
             tuple(tail) if tail else None, p.gss, p.gpp, p.gp2, p.hsp,
-            p.F0SD, p.G2SD, p.rho_core, p.feather, p.d_quantum_number, p.d_electrons, p.d_screening)
+            p.F0SD, p.G2SD, p.rho_core, p.feather, p.d_quantum_number, p.d_electrons, p.d_screening,
+            p.shell_average)
 
 
 def _pair_key(p1, p2, c1, c2):
@@ -521,7 +522,7 @@ def d_pair_effective_w(pA, pB, coordA, coordB, w_sp):
     Weff = np.array(W, dtype=np.float64)          # a copy: the TETCI blocks are cached
     a, b = min(nA, 4), min(nB, 4)
     Weff[:a, :a, :b, :b] = w_sp[:a, :a, :b, :b]
-    if pA.feather and pB.feather and (pA.d_electrons or pB.d_electrons):
+    if pA.shell_average and pB.shell_average and (pA.d_electrons or pB.d_electrons):
         from .packing import pack, unpack
         from .pm7 import transition_packed
         Weff = unpack(transition_packed(pack(Weff, nA, nB), pA, pB), nA, nB)

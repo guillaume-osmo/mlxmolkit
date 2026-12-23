@@ -138,14 +138,13 @@ def test_the_hybrid_dipole_matches_mopac_on_sp_molecules(mol):
 @pytest.mark.skipif(not HAVE_MOPAC, reason="mopac binary not found")
 @pytest.mark.parametrize("mol", [H2S, PH3], ids=["H2S", "PH3"])
 def test_pm6_org_d_atoms_match_mopac(mol):
-    """Was 2.7e-02 (S) and 2.2e-02 (P) with PM6's tails; the method's own
-    tails bring it to ~3e-04. ⚠️ A ~2-5e-04 residual on ALL PM6-ORG atoms is
-    known and not yet explained (PM6 itself sits at 2e-05), so the bound here
-    is 1e-3, not the 1e-5 of a finished port."""
+    """Was 2.7e-02 (S) and 2.2e-02 (P) with PM6's tails, and 2-5e-04 on every
+    atom until the integrals went over to point charges at long range
+    (MOPAC's l_feather), as in PM7."""
     z, X = mol
     q, _ = _mlx(z, X, "PM6_ORG")
     qm, _ = _mopac(z, X, "PM6-ORG")
-    assert np.abs(q - qm).max() < 1e-3
+    assert np.abs(q - qm).max() < 5e-5
 
 
 @pytest.mark.skipif(not HAVE_MOPAC, reason="mopac binary not found")

@@ -37,6 +37,7 @@ def load_params():
             p = ElementParams(Z=z, symbol=symbol, n_valence=valence,
                               n_basis=1 if z == 1 else 9 if has_d else 4,
                               eheat=atomic_heat(z), has_d=has_d, feather=True,
+                              shell_average=True,
                               tail_exponents=tails, **gaussians, **values)
             from .params import _eisol_coefficients
             p.d_quantum_number = (3 if z <= 29 else 4 if z <= 47 else 5) if has_d else None
@@ -164,7 +165,7 @@ def _d_isolated_correction(p):
 
 def transition_core(block, p, partner):
     """PM7 rotatd shell-average Coulomb correction on a transition atom."""
-    if p.feather and p.d_electrons:
+    if p.shell_average and p.d_electrons:
         for shell in ([range(1,4), range(4,9)] if partner.n_basis > 1 else [range(4,9)]):
             ii = np.array(list(shell))
             block[ii,ii] += block[0,0]-np.mean(block[ii,ii])
@@ -173,7 +174,7 @@ def transition_core(block, p, partner):
 
 def transition_packed(w, a, b):
     """PM7 rotatd corrections; packed orbital-pair storage in A,B order."""
-    if not (a.feather and b.feather and (a.d_electrons or b.d_electrons)):
+    if not (a.shell_average and b.shell_average and (a.d_electrons or b.d_electrons)):
         return w
     da = np.arange(a.n_basis)*(np.arange(a.n_basis)+3)//2
     db = np.arange(b.n_basis)*(np.arange(b.n_basis)+3)//2

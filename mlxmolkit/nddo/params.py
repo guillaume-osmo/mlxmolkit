@@ -75,7 +75,8 @@ class ElementParams:
     d_quantum_number: int | None = None
     d_electrons: int = 0
     d_screening: bool = False  # ddpo for core/d integrals; sp electron integrals use calpar.
-    feather: bool = False  # Smooth PM7 transition to point-charge integrals
+    feather: bool = False  # Smooth transition to point-charge integrals (PM7, PM6-ORG)
+    shell_average: bool = False  # PM7 only: mean Coulomb integral of a d shell set to (ss|ss)
     rho_core: float | None = None  # Explicit MOPAC pocord, including zero; None uses legacy table.
 
 

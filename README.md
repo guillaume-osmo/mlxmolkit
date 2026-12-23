@@ -131,18 +131,18 @@ See [MOPAC port status](docs/MOPAC_PORT_STATUS.md) for validation and remaining 
 | PM7 | 40 elements, including Sc–Cu; closed-shell scalar and MLX batch, complete correction energy/gradient |
 | PM6 | 60 elements: the main group, Zn, Cd, Hg and the transition metals Sc–Cu, Y–Ag, La and Lu–Au; closed-shell. Molecules with transition metals are solved one at a time on the CPU, with a search for the lowest SCF state |
 | PM6_D | Alias for PM6; `PM6_SP` is not a registered method |
-| PM6-ORG | Its own 18-element parameter set and corrections |
+| PM6-ORG | Its own 18 elements: H, C, N, O, F, Na, Mg, P, S, Cl, K, Ca, Fe, Co, Zn, Se, Br, I; core repulsion, dispersion, hydrogen bonds and gradient of OpenMOPAC. Molecules with Fe or Co are solved one at a time on the CPU, like the metals of PM6 |
 | AM1\* / RM1\* | H, C, N, O geometry-corrected variants |
 | PM6-D3 / PM6-D3H4 / PM6-D3H4X | PM6 SCF with post-SCF energy corrections |
 
 Parameter coverage does not imply equal validation across all elements.
-Native NDDO uses current OpenMOPAC CODATA physical constants. PM7 includes its
-point-charge transition, dispersion, hydrogen bonding and geometry corrections
-in both `energy_eV` and the optimization gradient.
+Native NDDO uses current OpenMOPAC CODATA physical constants. PM7 and PM6-ORG
+include their point-charge transition, dispersion, hydrogen bonding and geometry
+corrections in both `energy_eV` and the optimization gradient.
 
 PM5 is unavailable: OpenMOPAC does not ship its proprietary implementation.
-The PM6-family geometry-dependent heat corrections still need their matching
-optimization gradients; the current optimizer differentiates `energy_eV`.
+The geometry-dependent heat corrections of PM6 and its D3/H4/X variants still need
+their matching optimization gradients; the current optimizer differentiates `energy_eV`.
 
 - **Full d-orbital support** — P, S, Cl (qn=3) and Br (qn=4) via the 22-integral
   local frame, rotated to the molecular frame with Wigner D-matrices. Covers YH,

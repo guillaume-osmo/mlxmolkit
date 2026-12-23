@@ -464,7 +464,7 @@ def _load_pm6_org() -> None:
             row = {k.strip(): (v.strip() if v else "") for k, v in raw.items() if k}
             z = int(row["N"])
             has_d = abs(_sf(row, "zeta_d")) > 1e-9
-            PM6_ORG_PARAMS[z] = ElementParams(
+            p = PM6_ORG_PARAMS[z] = ElementParams(
                 Z=z, symbol=row["sym"].strip(),
                 n_basis=(1 if z == 1 else (9 if has_d else 4)),
                 n_valence=_PM6_TORE.get(z, 0), eheat=atomic_heat(z),
@@ -473,10 +473,14 @@ def _load_pm6_org() -> None:
                 beta_s=_sf(row, "beta_s"), beta_p=_sf(row, "beta_p"),
                 gss=_sf(row, "g_ss"), gsp=_sf(row, "g_sp"), gpp=_sf(row, "g_pp"),
                 gp2=_sf(row, "g_p2"), hsp=_sf(row, "h_sp"), alpha=_sf(row, "alpha"),
-                gauss_K=[0.0] * 4, gauss_L=[0.0] * 4, gauss_M=[0.0] * 4,
+                gauss_K=[_sf(row, "Gaussian1_K"), 0.0, 0.0, 0.0],
+                gauss_L=[_sf(row, "Gaussian1_L"), 0.0, 0.0, 0.0],
+                gauss_M=[_sf(row, "Gaussian1_M"), 0.0, 0.0, 0.0],
                 zeta_d=_sf(row, "zeta_d"), beta_d=_sf(row, "beta_d"),
-                F0SD=_sf(row, "F0SD"), G2SD=_sf(row, "G2SD"), has_d=has_d)
-            PM6_ORG_PARAMS[z].eisol = _compute_eisol(PM6_ORG_PARAMS[z])
+                F0SD=_sf(row, "F0SD"), G2SD=_sf(row, "G2SD"), has_d=has_d,
+                # l_feather is on for PM6-ORG as for PM7; an explicit rho_core,
+                # zero included, keeps out the values of PM6
+                feather=True, rho_core=_sf(row, "rho_core"))
             # ⚠️ PM6-ORG's own one-centre tail exponents. Without them the SCF
             # fell back to the PM6 table for every d atom, which put PM6-ORG's
             # sulfur 2.7e-02 e and phosphorus 2.2e-02 e from MOPAC 23 while its
@@ -485,7 +489,14 @@ def _load_pm6_org() -> None:
             tail = (_sf(row, "s_orb_exp_tail"), _sf(row, "p_orb_exp_tail"),
                     _sf(row, "d_orb_exp_tail"))
             if has_d and all(t > 0 for t in tail):
-                PM6_ORG_PARAMS[z].tail_exponents = tail
+                p.tail_exponents = tail
+            p.d_electrons = _eisol_coefficients(z)[2]
+            if p.d_electrons:
+                p.d_quantum_number = principal_qn(z) - 1
+                _transition_parameters(p)
+            if z != 1:
+                p.hsp = max(1e-7, p.hsp)
+            p.eisol = _compute_eisol(p) + _d_isolated_correction(p)
 
 
 _load_pm6_org()

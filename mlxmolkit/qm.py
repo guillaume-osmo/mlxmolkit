@@ -72,9 +72,10 @@ class QMSession:
         """Single-point SCF; the ``nddo_energy`` result dict, unchanged.
 
         Units are in the key names. Post-SCF corrections (the D3H4 dispersion
-        and H-bond terms, PM7's corrections) follow MOPAC and are included in
-        ``heat_of_formation_kcal`` / ``heat_of_formation_eV`` only;
-        ``energy_eV`` is the SCF total. Check ``result["converged"]``.
+        and H-bond terms, the corrections of PM7 and PM6-ORG) follow MOPAC and
+        are included in ``heat_of_formation_kcal`` / ``heat_of_formation_eV``.
+        ``energy_eV`` includes those of PM7 and PM6-ORG only; for the other
+        methods it is the SCF total. Check ``result["converged"]``.
         """
         from mlxmolkit.nddo import nddo_energy
 

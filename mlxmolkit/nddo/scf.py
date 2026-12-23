@@ -68,7 +68,7 @@ from .integrals import (
     EV,
 )
 from .two_center_integrals import two_center_integrals, _compute_multipole_params, EV
-from .integrals import PM6_CORE_CORE_METHODS
+from .integrals import PM6_CORE_CORE_METHODS, geometry_correction_model
 from .pwcct import (c_triple_bond_correction, dispersion_correction,
                     nhco_dihedral_correction, normalize_method,
                     nsp2_correction)
@@ -570,7 +570,7 @@ def _pair_fock_twocentre(F, P, pA, pB, sA, sB, rA, rB, w=None):
     """
     if w is None:
         w, _, _ = rotate_integrals_to_molecular_frame(pA, pB, rA, rB)
-    if pA.feather and pB.feather and (pA.d_electrons or pB.d_electrons):
+    if pA.shell_average and pB.shell_average and (pA.d_electrons or pB.d_electrons):
         from .d_two_center import d_pair_effective_w
         full = d_pair_effective_w(pA, pB, rA, rB, w)
         a, b = slice(sA, sA+pA.n_basis), slice(sB, sB+pB.n_basis)
@@ -1110,8 +1110,8 @@ def _pm6_heat_corrections(atoms, coords, method) -> float:
         if (method_pm6 .and. N_3_present) atheat = atheat + nsp2_correction()
         atheat = atheat + sum_dihed             ! htype*sin(angle)**2 over O=C-N-H
 
-    PM7 dispatches to its complete correction model before the PM6 cases,
-    including Si-O-H and the PM7 dispersion/hydrogen-bonding terms.
+    PM7 and PM6-ORG dispatch to their complete correction models before the PM6
+    cases, with the dispersion and hydrogen-bonding terms of each.
 
     None of these exist in PYSEQM, which is why the vendored port never had
     them, and why an mlxmolkit total energy could agree with MOPAC's own ENPART
@@ -1119,9 +1119,9 @@ def _pm6_heat_corrections(atoms, coords, method) -> float:
     """
     from .pwcct import DISPERSION_METHODS
     canonical = normalize_method(method)
-    if canonical == 'PM7':
-        from .pm7_corrections import corrections
-        return sum(corrections(atoms, coords).values())
+    model = geometry_correction_model(canonical)
+    if model is not None:
+        return sum(model.corrections(atoms, coords).values())
     if (canonical not in PM6_CORE_CORE_METHODS
             and canonical not in DISPERSION_METHODS):
         return 0.0
@@ -1143,6 +1143,13 @@ def _scf_density_mix(delta: float, has_d: bool, *, warmup: bool) -> float:
     if delta > 0.01:
         return 0.5
     return 0.8
+
+
+def _scf_density_mix_mx(delta: mx.array, has_d: mx.array, *, warmup: bool) -> mx.array:
+    """:func:`_scf_density_mix` for a batch, shaped (N, 1, 1)."""
+    slow, first = mx.where(has_d, 0.05, 0.4), mx.where(has_d, 0.3, 0.5)
+    mix = first if warmup else mx.where(delta > 0.1, slow, mx.where(delta > 0.01, 0.5, 0.8))
+    return mix[:, None, None]
 
 
 def _run_scf(H, P, fock, n_occ, has_d, max_iter, conv_tol, warm_start=False, verbose=False):
@@ -1256,17 +1263,17 @@ def _run_scf(H, P, fock, n_occ, has_d, max_iter, conv_tol, warm_start=False, ver
 
 
 def _has_open_d_shell(params) -> bool:
-    """True if a PM6 transition metal is present, whose SCF has several solutions.
+    """True if a transition metal of PM6 or PM6-ORG is present, whose SCF has several solutions.
 
     PM7 keeps its single start: its CPU and Metal batches are validated against each other.
     """
-    return any(p.d_electrons and not p.feather for p in params)
+    return any(p.d_electrons and not p.shell_average for p in params)
 
 
 def _neutral_atom_occupation(p: ElementParams) -> np.ndarray:
     """Electrons per orbital in the starting density of a neutral, spherical atom (MOPAC moldat)."""
     occupation = np.zeros(p.n_basis)
-    if p.d_electrons and not p.feather:
+    if p.d_electrons and not p.shell_average:
         # s first, then the d shell, then whatever is left in p
         n_s = min(p.n_valence, 2)
         n_d = min(p.n_valence - n_s, 10)
@@ -1304,8 +1311,8 @@ def nddo_energy(
 
     Returns:
         Energy, heat of formation, density, charges and convergence metadata.
-        For PM7, energy_eV includes all geometry corrections and is the
-        optimization objective. scf_energy_eV is electronic_eV + nuclear_eV;
+        For PM7 and PM6-ORG, energy_eV includes all geometry corrections and is
+        the optimization objective. scf_energy_eV is electronic_eV + nuclear_eV;
         geometry_correction_eV is the separately reported correction.
         Other methods retain their existing energy_eV conventions.
     """
@@ -1518,7 +1525,7 @@ def _nddo_energy_at_geometry(
     correction = _pm6_heat_corrections(atoms, coords, method)
     eheat_total = eheat_total + correction
     E_hof_eV = E_binding_eV + eheat_total / EV_TO_KCAL
-    if normalize_method(method) == 'PM7':
+    if geometry_correction_model(method) is not None:
         E_total += correction / EV_TO_KCAL
 
     # Mulliken partial charges (NDDO/ZDO): q_A = Z_valence(A) - Σ_{μ∈A} P_μμ.
@@ -1850,7 +1857,9 @@ def nddo_energy_batch(
                           molecular_charges=molecular_charges,
                           method=method)
     MB = batch.max_basis
-    is_pm7 = normalize_method(method) == 'PM7'
+    # PM7 and PM6-ORG: energy_eV includes the geometry corrections, and the
+    # density is mixed like the scalar SCF does
+    complete_energy = geometry_correction_model(method) is not None
     has_d = np.any(batch.atom_norb > 4, axis=1)
 
     # Initial density: MOPAC-style neutral-atom diagonal guess (matches the
@@ -1951,12 +1960,13 @@ def nddo_energy_batch(
                 converged_arr[mol_idx] = True
                 n_iter_arr[mol_idx] = iteration + 1
 
-            # Undamped PM7 batch updates can converge to a higher-energy
-            # root. Use the scalar SCF's adaptive mixing based on RMS change.
-            if is_pm7 and not converged_arr[mol_idx]:
+            # Undamped batch updates can converge to a higher-energy root (PM7;
+            # Na2 in PM6-ORG). Use the scalar SCF's adaptive mixing based on RMS
+            # change.
+            if complete_energy and not converged_arr[mol_idx]:
                 rms_change = np.sqrt(np.mean(density_change ** 2))
                 mix = _scf_density_mix(rms_change, has_d[mol_idx], warmup=iteration < 3)
-            elif not is_pm7 and iteration < 2:
+            elif not complete_energy and iteration < 2:
                 mix = 0.5
             else:
                 mix = 1.0
@@ -2003,7 +2013,7 @@ def nddo_energy_batch(
             atoms, batch.coords_list[mol_idx], method)
         eheat += correction
         E_hof = E_binding + eheat / EV_TO_KCAL
-        if is_pm7:
+        if complete_energy:
             E_total += correction / EV_TO_KCAL
 
         # Eigenvalues
@@ -2207,6 +2217,9 @@ def rm1_energy_batch_mlx(
         from .scf_update_metal import density_update
         n_iter_gpu = mx.array(n_iter_arr)
 
+    damped = normalize_method(method) == 'PM6_ORG'
+    has_d_mx = mx.array(np.any(batch.atom_norb > 4, axis=1))
+
     F = None
     eigvals_final = None
     for iteration in range(max_iter):
@@ -2296,8 +2309,13 @@ def rm1_energy_batch_mlx(
                     n_iter_arr[idx] = iteration + 1
             converged_mask = converged_mask | new_conv
 
-            # 6. Density mixing for first 2 iterations.
-            if iteration < 2:
+            # 6. Density mixing: for the first 2 iterations, or in PM6-ORG as in
+            # the scalar SCF, without which Na2 ends in a higher-energy root.
+            if damped:
+                rms = mx.sqrt(mx.sum((P_new - P) ** 2, axis=(-2, -1)) / n_basis_mx ** 2)
+                mix = _scf_density_mix_mx(rms, has_d_mx, warmup=iteration < 3)
+                candidate = mix * P_new + (1.0 - mix) * P
+            elif iteration < 2:
                 candidate = 0.5 * P_new + 0.5 * P
             else:
                 candidate = P_new
@@ -2410,7 +2428,7 @@ def rm1_energy_batch_mlx(
             atoms, batch.coords_list[mol_idx], method)
         eheat += correction
         E_hof = E_binding + eheat / EV_TO_KCAL
-        if normalize_method(method) == 'PM7':
+        if geometry_correction_model(method) is not None:
             E_total += correction / EV_TO_KCAL
         # Drop the spurious huge eigenvalues from padding.
         eigvals_active = eigvals_np[mol_idx, :nb]
