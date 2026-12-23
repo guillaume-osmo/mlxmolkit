@@ -242,8 +242,13 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
     
     rho_1[isX] = rho1(hsp[isX],dd[isX])
     rho_2[isX] = rho2(hpp[isX],qq[isX])
-    rho_2d[isX] = POIJ(2,qq[isX]*math.sqrt(2),hppd[isX])
-    ##rho_2[isX] = POIJ(2,qq[isX]*math.sqrt(2),hpp[isX])
+    # d-path pp-quadrupole additive: use the SAME clamped hpp as the sp additive (line ~121,
+    # hpp=max(0.5*(gpp-gp2),0.1)). Fluorine uniquely has gpp<gp2 -> unclamped hppd is negative,
+    # which drives POIJ's golden-section to its 5.0 rail-clamp (the objective ev8*g(y)-fg is
+    # monotone toward a2 for negative fg), collapsing the Si-dd x F-pp quadrupole coupling ~478x
+    # and under-populating the d-shell (SiF4 residual). MOPAC's PO3(F)=0.86543 corresponds to the
+    # clamped value: POIJ(2, DD3, 0.1)=0.86542. Cl/O/N have gpp>gp2 so hpp==hppd (untouched).
+    rho_2d[isX] = POIJ(2,qq[isX]*math.sqrt(2),hpp[isX])
 
     #print("PRE-ROTATE2:", time.time() - t1)
 

@@ -33,11 +33,22 @@ EV2 = EV / 4.0
 # Condon parameter computation (PYSEQM uses MAIN zeta for AIJL,
 # TAIL exponents for ds_add/dp_add/dd_add/dd0_add/dd4/dp3).
 PM6_TAIL_EXPONENTS = {
-    # Z: (s_tail, p_tail, d_tail)
+    # Z: (s_tail, p_tail, d_tail) = MOPAC zsn6/zpn6/zdn6 (internal 2-electron
+    # exponents, NOT the zeta overlap exponents). Values from OpenMOPAC
+    # parameters_for_PM6_C.F90. A missing entry silently falls back to the
+    # zeta (overlap) exponents below, which corrupts every d Slater-Condon
+    # integral — that was the As/Si/Al/Sb bug (Si zdn=0.71 diffuse vs zeta_d=2.13).
+    # This table MUST cover every MAIN-GROUP PM6 d-element (see the coverage
+    # guard test in tests/test_semiempirical_mopac_parity.py). Transition metals
+    # (Sc-Cu, Z 21-29) are open-shell and unsupported by this closed-shell SCF.
+    13: (4.742341, 4.669626, 7.131138),  # Al
+    14: (8.388111, 1.843048, 0.708600),  # Si
     15: (6.04271, 2.37647, 7.14775),   # P
     16: (0.479722, 1.015507, 4.31747), # S
     17: (0.9563, 2.46407, 6.41033),    # Cl
+    33: (2.006543, 3.316832, 4.653440),  # As
     35: (3.09478, 3.06576, 2.82),      # Br
+    51: (5.993591, 6.145086, 5.704031),  # Sb
     53: (9.13524, 6.88819, 3.79152),   # I
 }
 

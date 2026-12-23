@@ -130,6 +130,23 @@ class TestElementCoverage(unittest.TestCase):
             for z, p in METHOD_PARAMS[meth].items():
                 self.assertGreater(abs(p.Uss), 1e-6, f"{meth} Z={z} has zero U_ss (garbage)")
 
+    def test_pm6_maingroup_d_elements_have_tail_exponents(self):
+        """ROOT-CAUSE GUARD (the As/Si/Al/Sb bug): every MAIN-GROUP PM6 d-orbital
+        element must have a PM6_TAIL_EXPONENTS entry. A missing entry silently falls
+        back to the zeta OVERLAP exponents, corrupting the diffuse-d Slater-Condon
+        integrals (Si zdn=0.71 -> zeta_d=2.13 over-fills the d-shell). This guard
+        makes a future d-element that lacks tail exponents fail loudly instead of
+        silently mis-charging. Transition metals (Sc-Cu, Z 21-29) are excluded:
+        open-shell, unsupported by this closed-shell SCF regardless of exponents."""
+        from mlxmolkit.rm1.tetci_multipole_pyseqm import PM6_TAIL_EXPONENTS
+        transition = set(range(21, 30))  # Sc..Cu
+        mg_d = [z for z, p in METHOD_PARAMS["PM6"].items()
+                if getattr(p, "has_d", False) and z not in transition]
+        missing = sorted(z for z in mg_d if z not in PM6_TAIL_EXPONENTS)
+        self.assertEqual(missing, [],
+                         f"main-group PM6 d-elements missing tail exponents "
+                         f"(will silently fall back to zeta): {missing}")
+
 
 @unittest.skipUnless(_IMPORTS_OK and _HAVE_MOPAC, f"OpenMOPAC not at {MOPAC_BIN}")
 class TestMopacParity(unittest.TestCase):
@@ -189,13 +206,65 @@ class TestMopacParity(unittest.TestCase):
         self.assertLess(self._atom_delta("C[Se]C", 34, "PM3"), _TOL, "PM3 Se")
         self.assertLess(self._atom_delta("C[As](C)C", 33, "PM3"), _TOL, "PM3 As")
 
-    @unittest.expectedFailure
-    def test_pm6_injected_d_elements_exact_KNOWN_GAP(self):
-        """As/Si (PM6 d-orbital) do NOT yet match MOPAC — native d-two-center Fock is incomplete
-        (scf.py _pm6d_via_pyseqm: missing dd_pp, dd_sp, exchange, d-nuclear-attraction). When that is
-        completed this XFAIL becomes XPASS -> remove the decorator."""
-        self.assertLess(self._atom_delta("C[As](=O)(O)O", 33), _TOL, "As")
-        self.assertLess(self._atom_delta("C[Si](C)(C)C", 14), _TOL, "Si")
+    def test_pm6_injected_d_elements_exact(self):
+        """Main-group PM6 d-orbital elements (Si, As, Al, Sb) match MOPAC for standard
+        bonding (C/N/O/H/S/Cl neighbors).
+
+        Fixed by adding these elements to PM6_TAIL_EXPONENTS: the d-orbital Slater-
+        Condon integrals require MOPAC's internal two-electron exponents (zsn/zpn/zdn),
+        but Si/As/Al/Sb were absent from the table and silently fell back to the zeta
+        OVERLAP exponents. Si zdn=0.71 (diffuse) became zeta_d=2.13, over-stabilising
+        the d-shell (d-population 2.80 vs MOPAC 0.77) and pushing q(As) 0.27 e off
+        (AlCl3 0.28, SbCl3 0.033 likewise). With the correct tail exponents (+ the As
+        g_p2 transcription fix) these are bit-exact. The residual d-orbital+fluorine
+        case is a separate, pre-existing limitation — see
+        test_pm6_d_orbital_fluorine_residual_KNOWN."""
+        for smi, z, label in [
+            ("C[As](=O)(O)O", 33, "As methylarsonic"),
+            ("C[As](C)C", 33, "As trimethylarsine"),
+            ("C[As](C)(=O)O", 33, "As cacodylic"),
+            ("C[Si](C)(C)C", 14, "Si TMS"),
+            ("Cl[Si](Cl)(Cl)Cl", 14, "Si SiCl4"),
+            ("[SiH4]", 14, "Si SiH4"),
+            ("Cl[Al](Cl)Cl", 13, "Al AlCl3"),
+            ("C[Al](C)C", 13, "Al Me3Al"),
+            ("Cl[Sb](Cl)Cl", 51, "Sb SbCl3"),
+            ("C[Sb](C)C", 51, "Sb Me3Sb"),
+            ("[SbH3]", 51, "Sb stibine"),
+        ]:
+            self.assertLess(self._atom_delta(smi, z), _TOL, label)
+
+    def test_pm6_d_orbital_fluorine_exact(self):
+        """A d-orbital atom bonded to FLUORINE now matches MOPAC bit-exact (was a
+        ~0.003-0.045 e/M-F residual, the center always too positive; SiF4 +0.019,
+        SF6 +0.045).
+
+        ROOT CAUSE (fixed): the d-path pp-quadrupole additive term (rho_2d in
+        _pyseqm_port/two_elec_two_center_int_np.py) was computed as
+        POIJ(2, qq*sqrt(2), hppd) with the UNCLAMPED hppd = 0.5*(gpp-gp2). Fluorine
+        is the only common neighbour with gpp < gp2 (8.42 < 12.18), so hppd is
+        NEGATIVE (-1.88); POIJ's golden-section objective ev8*g(y)-fg is then monotone
+        toward its a2=5.0 rail, so rho_2d clamped to 5.0. That collapsed the Si-dd x
+        F-pp quadrupole-quadrupole two-center integral ~478x (0.0132 -> 2.8e-5 eV),
+        under-attracting the d-shell over each M-F bond -> Si d-shell under-populated
+        by 0.016 e -> Si too positive. The sp-path additive (rho_2, same molecule) was
+        already correct because it uses hpp = max(0.5*(gpp-gp2), 0.1) (clamped): POIJ(2,
+        DD3, 0.1) = 0.86542 = MOPAC's PO3(F)=0.86543. FIX: rho_2d now uses the same
+        clamped hpp. Cl/O/N have gpp>gp2 so hpp==hppd (untouched) -> inherently
+        F-specific, verified against the compiled OpenMOPAC fordd/charg oracle.
+
+        The controls pin it F-AND-d specific: it must stay exact on a non-d center
+        (CF4) and a non-F d center (SiCl4)."""
+        for smi, z, label in [
+            ("F[Si](F)(F)F", 14, "SiF4"),
+            ("FP(F)F", 15, "PF3"),
+            ("F[Sb](F)F", 51, "SbF3"),
+            ("O=S(=O)(F)F", 16, "SO2F2"),
+            ("FS(F)(F)(F)(F)F", 16, "SF6 (hypervalent, was worst ~0.045)"),
+            ("FC(F)(F)F", 6, "CF4 control (non-d center)"),
+            ("Cl[Si](Cl)(Cl)Cl", 14, "SiCl4 control (non-F d center)"),
+        ]:
+            self.assertLess(self._atom_delta(smi, z), _TOL, f"{label} d+F not bit-exact")
 
 
 if __name__ == "__main__":
