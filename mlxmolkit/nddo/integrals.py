@@ -267,6 +267,23 @@ PM6_CORE_CORE_METHODS = frozenset({'PM6', 'PM6_D',
                                    'PM6_D3', 'PM6_D3H4', 'PM6_D3H4X'})
 
 
+def geometry_correction_model(method: str):
+    """The module with `corrections` and `correction_gradient` of PM7 or PM6-ORG, else None.
+
+    The energy_eV of these two methods includes the geometry-only corrections
+    (dispersion, hydrogen bonds, ...), as MOPAC's gradient does, so a gradient
+    or an optimisation has to include them too.
+    """
+    canonical = normalize_method(method)
+    if canonical == 'PM7':
+        from . import pm7_corrections
+        return pm7_corrections
+    if canonical == 'PM6_ORG':
+        from . import pm6_org_corrections
+        return pm6_org_corrections
+    return None
+
+
 def nuclear_repulsion_for_method(
     atoms: list[int],
     coords: np.ndarray,
@@ -291,13 +308,8 @@ def nuclear_repulsion_for_method(
         return sum(pair_repulsion(params[atoms[i]], params[atoms[j]], coords[i], coords[j])
                    for i in range(len(atoms)) for j in range(i + 1, len(atoms)))
     if canonical == 'PM6_ORG':
-        from .pwcct import pm6_org_pair_repulsion
-        coords = np.asarray(coords, dtype=np.float64)
-        n = len(atoms)
-        return float(sum(
-            pm6_org_pair_repulsion(atoms[i], atoms[j], params[atoms[i]],
-                                   params[atoms[j]], coords[i], coords[j])
-            for i in range(n) for j in range(i + 1, n)))
+        from .pwcct import pm6_org_nuclear_repulsion
+        return pm6_org_nuclear_repulsion(atoms, coords, params)
     if canonical in PM6_CORE_CORE_METHODS:
         from .pwcct import pm6_nuclear_repulsion
         return pm6_nuclear_repulsion(atoms, coords, params)
@@ -367,6 +379,11 @@ def pair_repulsion_for_method(atoms, coords, i, j, params, method) -> float:
     if normalize_method(method) == 'PM7':
         from .pm7 import pair_repulsion
         return pair_repulsion(params[atoms[i]], params[atoms[j]], coords[i], coords[j])
+    if normalize_method(method) == 'PM6_ORG':
+        from .pwcct import pm6_org_pair_repulsion
+        return pm6_org_pair_repulsion(atoms[i], atoms[j],
+                                      params[atoms[i]], params[atoms[j]],
+                                      coords[i], coords[j])
     if normalize_method(method) in PM6_CORE_CORE_METHODS:
         from .pwcct import pm6_pair_repulsion
         return pm6_pair_repulsion(atoms[i], atoms[j],

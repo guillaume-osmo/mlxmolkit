@@ -26,7 +26,9 @@ import mlx.core as mx
 from rdkit import Chem
 from rdkit.Chem import AllChem, rdDistGeom, rdForceFieldHelpers
 
-from mlxmolkit.bfgs_metal import BfgsResult, lbfgs_minimize, bfgs_minimize, EnergyGradFn
+from mlxmolkit.bfgs_metal import (
+    DEFAULT_MAX_ITERS, BfgsResult, lbfgs_minimize, bfgs_minimize, EnergyGradFn,
+)
 
 
 @dataclass
@@ -91,10 +93,10 @@ def _make_mmff_energy_grad(mol: Chem.Mol, conf_id: int = 0):
 def mmff_optimize(
     mol: Chem.Mol,
     conf_id: int = 0,
-    max_iters: int = 200,
+    max_iters: Optional[int] = None,
     grad_tol: float = 1e-4,
     method: str = "bfgs",
-    m: int = 10,
+    m: int = 30,
     scale_grads: bool = True,
 ) -> MMFFResult:
     """
@@ -107,7 +109,7 @@ def mmff_optimize(
     Args:
         mol: RDKit molecule with at least one conformer.
         conf_id: conformer ID to optimize.
-        max_iters: maximum BFGS/L-BFGS iterations.
+        max_iters: maximum iterations (default: 1000 for BFGS, 3000 for L-BFGS).
         grad_tol: gradient convergence tolerance.
         method: "bfgs" (default, like nvMolKit) or "lbfgs".
         m: L-BFGS history size (only for method="lbfgs").
@@ -116,6 +118,9 @@ def mmff_optimize(
     Returns:
         MMFFResult with optimized energy, positions, etc.
     """
+    if max_iters is None:
+        max_iters = DEFAULT_MAX_ITERS["lbfgs" if method == "lbfgs" else "bfgs"]
+
     energy_grad_fn, n_atoms = _make_mmff_energy_grad(mol, conf_id)
 
     conf = mol.GetConformer(conf_id)
@@ -147,10 +152,10 @@ def mmff_optimize(
 
 def mmff_optimize_confs(
     mol: Chem.Mol,
-    max_iters: int = 200,
+    max_iters: Optional[int] = None,
     grad_tol: float = 1e-4,
     method: str = "bfgs",
-    m: int = 10,
+    m: int = 30,
     scale_grads: bool = True,
 ) -> list[MMFFResult]:
     """
@@ -158,7 +163,7 @@ def mmff_optimize_confs(
 
     Args:
         mol: RDKit molecule with one or more conformers.
-        max_iters: maximum iterations per conformer.
+        max_iters: maximum iterations per conformer (default: 1000 for BFGS, 3000 for L-BFGS).
         grad_tol: gradient tolerance.
         method: "bfgs" (default) or "lbfgs".
         m: L-BFGS history size.
@@ -179,7 +184,7 @@ def mmff_optimize_confs(
 def generate_and_optimize(
     smiles: str,
     n_conformers: int = 5,
-    max_iters: int = 200,
+    max_iters: Optional[int] = None,
     grad_tol: float = 1e-4,
     random_seed: int = 42,
     method: str = "bfgs",
@@ -196,7 +201,7 @@ def generate_and_optimize(
     Args:
         smiles: SMILES string.
         n_conformers: number of conformers to generate.
-        max_iters: max BFGS iterations per conformer.
+        max_iters: max iterations per conformer (default: 1000 for BFGS, 3000 for L-BFGS).
         grad_tol: gradient tolerance.
         random_seed: random seed for ETKDG.
         method: "bfgs" (default) or "lbfgs".

@@ -39,7 +39,7 @@ def _compute_multipole_params(p: ElementParams) -> tuple[float, float, float, fl
     Returns: da, qa, rho0, rho1, rho2
     """
     return _multipole_params_cached(
-        p.Z, p.n_basis, p.gss, p.zeta_s, p.zeta_p, p.hsp, p.gpp, p.gp2, p.feather and bool(p.d_electrons) and p.d_screening)
+        p.Z, p.n_basis, p.gss, p.zeta_s, p.zeta_p, p.hsp, p.gpp, p.gp2, bool(p.d_electrons) and p.d_screening)
 
 
 @lru_cache(maxsize=None)
@@ -491,7 +491,7 @@ def two_center_integrals_batch(pair_params, R_ang):
 
     mp = {}                                     # memoised per element
     def params_of(p):
-        key = (p.Z, p.n_basis, p.gss, p.zeta_s, p.zeta_p, p.hsp, p.gpp, p.gp2, p.feather and bool(p.d_electrons) and p.d_screening)
+        key = (p.Z, p.n_basis, p.gss, p.zeta_s, p.zeta_p, p.hsp, p.gpp, p.gp2, bool(p.d_electrons) and p.d_screening)
         if key not in mp:
             mp[key] = _compute_multipole_params(p)
         return mp[key]

@@ -115,9 +115,7 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
     #       valence shell charge for H, tore[6]=4, valence shell charge for C
     tore = const.tore
     qn = const.qn
-    qnd = const.qnD_int
     hpp = 0.5 * (gpp - gp2)
-    hppd = 0.5 * (gpp - gp2)
     hpp = torch.clamp_min(hpp, 0.1)
     qn0=qn[Z]
     qnd0=qn[Z]
@@ -131,7 +129,6 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
     rho_0=np.zeros(qn0.shape, dtype=np.float64)
     rho_1=np.zeros(qn0.shape, dtype=np.float64)
     rho_2=np.zeros(qn0.shape, dtype=np.float64)
-    rho_2d=np.zeros(qn0.shape, dtype=np.float64)
 
 
 
@@ -166,7 +163,7 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
         mask_b = ((Z > 12) & (Z < 18)) | ((Z > 32) & (Z < 36)) | ((Z > 50) & (Z < 54))
     else:
         mask_b = torch.zeros_like(mask_a)
-    active = (mask_a | mask_b) & ((zetad > 0) if themethod == "PM7" else True)
+    active = (mask_a | mask_b) & (zetad > 0)
     if active.any():
         active_idx = torch.nonzero(active, as_tuple=False).squeeze(1).tolist()
         key_map = {}
@@ -211,7 +208,7 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
     t1 =     time.time()
 
     dp= AIJ52/math.sqrt(5)
-    isY = (zetad > 0) if themethod == "PM7" else qnd[Z] > 0
+    isY = zetad > 0
     D = torch.sqrt(AIJ43*math.sqrt(1.0000/15.0000))*math.sqrt(2.0000)
     ds = D
     DS = np.zeros(qn0.shape, dtype=np.float64)
@@ -242,12 +239,11 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
     
     rho_1[isX] = rho1(hsp[isX],dd[isX])
     rho_2[isX] = rho2(hpp[isX],qq[isX])
-    rho_2d[isX] = POIJ(2,qq[isX]*math.sqrt(2),hppd[isX])
-    for z, mp in getattr(const, 'pm7_multipoles', {}).items():
+    for z, mp in getattr(const, 'transition_multipoles', {}).items():
         selected = Z == z
         dd[selected], qq[selected], rho_0[selected], rho_1[selected], rho_2[selected] = mp
-    if themethod == "PM7":
-        rho_2d = rho_2.copy()
+    # Fluorine has gpp < gp2, so the d integrals need the clamped hpp that rho_2 is solved from.
+    rho_2d = rho_2.copy()
     ##rho_2[isX] = POIJ(2,qq[isX]*math.sqrt(2),hpp[isX])
 
     #print("PRE-ROTATE2:", time.time() - t1)
@@ -328,16 +324,10 @@ def rotate(ni,nj,xij,rij,tore,da,db, qa,qb, dpa, dpb, dsa, dsb, dda, ddb, rho0a,
     # +++++
     #***************************************************************************
     #xij = xij0/torch.norm(xij,dim=1,keepdim=True)
-    YH = (((ni > 12) & (ni <18)) | ((ni > 20) & (ni <30)) | ((ni > 32) & (ni <36)) | ((ni > 38) & (ni <48)) | ((ni > 50) & (ni <54)) | ((ni > 70) & (ni <80)) | (ni ==57))  & (nj==1)
-    YX = (((ni > 12) & (ni <18)) | ((ni > 20) & (ni <30)) | ((ni > 32) & (ni <36)) | ((ni > 38) & (ni <48)) | ((ni > 50) & (ni <54)) | ((ni > 70) & (ni <80)) | (ni ==57)) & \
-         ((nj <= 12) | ((nj >= 18) & (nj <=20)) | ((nj >= 30) & (nj <= 32)) | ((nj >= 36) & (nj <= 38)) | ((nj >= 48) & (nj <= 50)) | ((nj >= 54) & (nj <= 56)) | ((nj >= 80) & (nj <= 83))) & (nj !=1)
-    YY = (((ni > 12) & (ni <18)) | ((ni > 20) & (ni <30)) | ((ni > 32) & (ni <36)) | ((ni > 38) & (ni <48)) | ((ni > 50) & (ni <54)) | ((ni > 70) & (ni <80)) | (ni ==57)) &\
-         (((nj > 12) & (nj <18)) | ((nj > 20) & (nj <30)) | ((nj > 32) & (nj <36)) | ((nj > 38) & (nj <48)) | ((nj > 50) & (nj <54)) | ((nj > 70) & (nj <80)) | (nj ==57))
-
-    if themethod == "PM7":
-        YH = (rho3a > 0) & (nj == 1)
-        YX = (rho3a > 0) & (rho3b == 0) & (nj > 1)
-        YY = (rho3a > 0) & (rho3b > 0)
+    # A centre has d orbitals if its d additive term is set; upstream lists the elements instead.
+    YH = (rho3a > 0) & (nj == 1)
+    YX = (rho3a > 0) & (rho3b == 0) & (nj > 1)
+    YY = (rho3a > 0) & (rho3b > 0)
 
     #enuc is not computed at this moment
 #    if(themethod == "PM6"):

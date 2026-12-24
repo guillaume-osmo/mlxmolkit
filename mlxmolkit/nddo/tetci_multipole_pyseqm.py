@@ -209,7 +209,7 @@ def pyseqm_d_params(pA) -> dict:
 
     # Slater-Condon parameters use TAIL exponents (PYSEQM convention)
     ds_add = 0.2 * _SC(2, ns, zs_tail, nd, zd_tail, ns, zs_tail, nd, zd_tail)
-    if pA.feather and g2sd > .001:
+    if g2sd > .001:
         ds_add = .2*g2sd
     dp_add = (4.0 / 15.0) * _SC(1, ns, zp_tail, nd, zd_tail, ns, zp_tail, nd, zd_tail)
     dd_add = (4.0 / 49.0) * _SC(2, nd, zd_tail, nd, zd_tail, nd, zd_tail, nd, zd_tail)

@@ -141,7 +141,7 @@ class TestElementCoverage(unittest.TestCase):
         self.assertEqual(len(METHOD_PARAMS["RM1"]), 10, "RM1 = full published set (Rocha 2006)")
         self.assertEqual(len(METHOD_PARAMS["AM1"]), 11, "AM1 base + Si from MOPAC CSV")
         self.assertEqual(len(METHOD_PARAMS["PM3"]), 25, "PM3 full main-group (sp-only)")
-        self.assertEqual(len(METHOD_PARAMS["PM6"]), 40, "PM6 full main-group (d-orbital)")
+        self.assertEqual(len(METHOD_PARAMS["PM6"]), 60, "PM6 main group, Sc-Cd, La and Lu-Hg")
 
     def test_pm6_covers_se_as_b(self):
         for z in (34, 33, 5):  # Se, As, B

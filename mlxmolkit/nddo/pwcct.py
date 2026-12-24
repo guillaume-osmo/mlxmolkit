@@ -21,9 +21,15 @@ Special cases:
        "scalar/exponent correction of C-C triple bonds"; they are applied in
        src/integrals/ccrep.F90 as `scale = scale + par1*exp(-par2*r)`, i.e.
        inside the factor multiplying Z_A*Z_B*gab, which is the form used here.
+  Si-O: extra -0.0007 * exp(-(R_ang - 2.9)^2) * Z_A*Z_B*gam term
+  pairs without parameters (chi = 0): the chi term becomes 10 * exp(-2.18 * R_ang), or
+       10 * exp(-3 * R_ang) if one atom is La-Lu, and MOPAC adds the Gaussian term twice
+
+rho0 is the additive term of the core. Sc, Fe, Ni, Y, La and Lu have their own one.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 import numpy as np
 import math
@@ -31,6 +37,8 @@ from typing import Dict, Tuple
 from .params import ANG_TO_BOHR
 
 from .constants import HARTREE_TO_EV as EV
+from .pm7 import core_radius
+from .point_charge import factors
 
 # MOPAC's v_par6(1) and v_par6(2), from src/models/parameters_for_PM6_C.F90,
 # where they are commented "Used in ccrep for scalar/exponent correction of C-C
@@ -91,15 +99,17 @@ def pm6_pair_repulsion(zi: int, zj: int, pA, pB,
     ZA = float(pA.n_valence)
     ZB = float(pB.n_valence)
 
-    rho0A = 0.5 * EV / pA.gss if pA.gss > 0 else 0.0
-    rho0B = 0.5 * EV / pB.gss if pB.gss > 0 else 0.0
-    gam = EV / np.sqrt(R_bohr ** 2 + (rho0A + rho0B) ** 2)
+    gam = EV / np.sqrt(R_bohr ** 2 + (core_radius(pA) + core_radius(pB)) ** 2)
 
     unpolcore = 1e-8 * ((float(zi) ** (1.0/3) + float(zj) ** (1.0/3)) / R_ang) ** 12
     chi, alp = get_pwcct(zi, zj)
 
     is_XH = ((zi in (6, 7, 8)) and zj == 1) or ((zj in (6, 7, 8)) and zi == 1)
-    if is_XH:
+    no_pair = abs(chi) < 1e-5
+    if no_pair:
+        decay = 3.0 if any(56 < z < 72 for z in (zi, zj)) else 2.18
+        expo2 = unpolcore + ZA * ZB * gam * (1.0 + 10.0 * math.exp(-decay * R_ang))
+    elif is_XH:
         expo2 = unpolcore + ZA * ZB * gam * (
             1.0 + 2.0 * chi * math.exp(-alp * R_ang ** 2))
     else:
@@ -108,13 +118,15 @@ def pm6_pair_repulsion(zi: int, zj: int, pA, pB,
 
     if zi == 6 and zj == 6:
         expo2 += ZA * ZB * gam * _CC_PAR1 * math.exp(-_CC_PAR2 * R_ang)
+    if {zi, zj} == {8, 14}:
+        expo2 -= ZA * ZB * gam * 0.7e-3 * math.exp(-(R_ang - 2.9) ** 2)
 
     t4 = ZA * ZB / R_ang
     t5 = sum(pA.gauss_K[k] * math.exp(-pA.gauss_L[k] * (R_ang - pA.gauss_M[k]) ** 2)
              for k in range(4) if pA.gauss_K[k] != 0)
     t6 = sum(pB.gauss_K[k] * math.exp(-pB.gauss_L[k] * (R_ang - pB.gauss_M[k]) ** 2)
              for k in range(4) if pB.gauss_K[k] != 0)
-    return expo2 + t4 * (t5 + t6)
+    return expo2 + t4 * (t5 + t6) * (2.0 if no_pair else 1.0)
 
 
 def pm6_nuclear_repulsion(
@@ -175,26 +187,23 @@ def pm6_pair_repulsion_batch(zi, zj, pair_params, coordI, coordJ, param_dict=Non
             by_z.setdefault(int(b), pB)
     top = max(by_z) + 1
     n_val = np.zeros(top)
-    gss = np.zeros(top)
+    rho0 = np.zeros(top)
     gK = np.zeros((top, 4))
     gL = np.zeros((top, 4))
     gM = np.zeros((top, 4))
     for z, p in by_z.items():
         n_val[z] = float(p.n_valence)
-        gss[z] = p.gss
+        rho0[z] = core_radius(p)
         gK[z], gL[z], gM[z] = p.gauss_K[:4], p.gauss_L[:4], p.gauss_M[:4]
 
     ZA, ZB = n_val[zi], n_val[zj]
-    gA, gB = gss[zi], gss[zj]
-    rho0A = np.where(gA > 0, 0.5 * EV / np.where(gA > 0, gA, 1.0), 0.0)
-    rho0B = np.where(gB > 0, 0.5 * EV / np.where(gB > 0, gB, 1.0), 0.0)
-    gam = EV / np.sqrt(R_bohr ** 2 + (rho0A + rho0B) ** 2)
+    gam = EV / np.sqrt(R_bohr ** 2 + (rho0[zi] + rho0[zj]) ** 2)
 
     unpolcore = 1e-8 * ((zi.astype(float) ** (1.0 / 3)
                          + zj.astype(float) ** (1.0 / 3)) / R_ang) ** 12
 
     # PWCCT is a function of the element pair, so it tabulates the same way
-    # n_val and gss do above: a handful of entries read by fancy indexing,
+    # n_val and rho0 do above: a handful of entries read by fancy indexing,
     # rather than a dict walk and two list comprehensions over every pair.
     chi_tab = np.zeros((top, top))
     alp_tab = np.zeros((top, top))
@@ -207,7 +216,12 @@ def pm6_pair_repulsion_batch(zi, zj, pair_params, coordI, coordJ, param_dict=Non
     damp = np.where(is_XH,
                     np.exp(-alp * R_ang ** 2),
                     np.exp(-alp * (R_ang + 0.0003 * R_ang ** 6)))
-    expo2 = unpolcore + ZA * ZB * gam * (1.0 + 2.0 * chi * damp)
+    no_pair = np.abs(chi) < 1e-5
+    lanthanide = ((zi > 56) & (zi < 72)) | ((zj > 56) & (zj < 72))
+    scale = np.where(no_pair, 10.0 * np.exp(-np.where(lanthanide, 3.0, 2.18) * R_ang), 2.0 * chi * damp)
+    scale -= np.where(np.minimum(zi, zj) * 100 + np.maximum(zi, zj) == 814,
+                      0.7e-3 * np.exp(-(R_ang - 2.9) ** 2), 0.0)
+    expo2 = unpolcore + ZA * ZB * gam * (1.0 + scale)
     expo2 = np.where((zi == 6) & (zj == 6),
                      expo2 + ZA * ZB * gam * _CC_PAR1 * np.exp(-_CC_PAR2 * R_ang), expo2)
 
@@ -216,7 +230,7 @@ def pm6_pair_repulsion_batch(zi, zj, pair_params, coordI, coordJ, param_dict=Non
     r = R_ang[:, None]
     t5 = np.where(KA != 0, KA * np.exp(-LA * (r - MA) ** 2), 0.0).sum(axis=1)
     t6 = np.where(KB != 0, KB * np.exp(-LB * (r - MB) ** 2), 0.0).sum(axis=1)
-    return expo2 + (ZA * ZB / R_ang) * (t5 + t6)
+    return expo2 + (ZA * ZB / R_ang) * (t5 + t6) * np.where(no_pair, 2.0, 1.0)
 
 
 # MOPAC applies a flat +12 kcal/mol per C≡C to the heat of formation, and it is
@@ -488,107 +502,128 @@ def dispersion_correction(atoms, coords, method) -> float:
 #     else              scale = scale + sum*parA
 #
 # with `sum` a saved local fixed at 0.01. Values are v_par_org(n) from
-# src/models/parameters_for_PM6_ORG_C.F90.
+# src/models/parameters_for_PM6_ORG_C.F90. That file labels 29-31 "F-H", but
+# ccrep applies them to S-C.
 _ORG_SUM = 0.01
 _ORG_STERIC = {
-    (1, 1):   (1.95072, 9.93668, 1.73449),   # H-H   par16/17/18
-    (6, 1):   (0.97354, 3.16312, 1.85191),   # C-H   par19/11/12
-    (7, 1):   (0.99964, 4.85533, 1.78033),   # N-H   par38/39/40
-    (8, 1):   (1.88549, 1.29664, 1.12466),   # O-H   par3/4/5
-    (16, 1):  (0.22856, 6.08399, 2.44074),   # S-H   par44/45/46
-    (6, 6):   (0.03076, 5.89911, 2.54117),   # C-C   par13/14/15
-    (7, 6):   (0.07450, 7.59406, 2.83229),   # N-C   par35/36/37
-    (8, 6):   (0.11796, 4.71122, 2.33136),   # C-O   par20/21/22
-    (16, 6):  (0.06917, 5.86395, 2.08820),   # S-C   par29/30/31
-    (8, 7):   (0.06759, 7.83635, 2.39365),   # N-O   par26/27/28
-    (16, 7):  (0.15561, 4.94374, 3.15741),   # S-N   par41/42/43
-    (8, 8):   (0.22071, 6.65530, 2.28968),   # O-O   par32/33/34
-    (16, 8):  (-0.01164, 7.15358, 2.75879),  # S-O   par23/24/25
+    (1, 1):   (1.95072008, 9.93668160, 1.73448743),   # H-H   par16/17/18
+    (6, 1):   (0.97353953, 3.16312327, 1.85191308),   # C-H   par19/11/12
+    (7, 1):   (0.99964027, 4.85532734, 1.78032801),   # N-H   par38/39/40
+    (8, 1):   (1.88549346, 1.29663856, 1.12465557),   # O-H   par3/4/5
+    (16, 1):  (0.22855618, 6.08398751, 2.44074236),   # S-H   par44/45/46
+    (6, 6):   (0.03076443, 5.89911268, 2.54117311),   # C-C   par13/14/15
+    (7, 6):   (0.07450271, 7.59405828, 2.83228505),   # N-C   par35/36/37
+    (8, 6):   (0.11796327, 4.71122155, 2.33136344),   # C-O   par20/21/22
+    (16, 6):  (0.06917316, 5.86395123, 2.08820430),   # S-C   par29/30/31
+    (8, 7):   (0.06759169, 7.83635303, 2.39364886),   # N-O   par26/27/28
+    (16, 7):  (0.15560543, 4.94373969, 3.15741465),   # S-N   par41/42/43
+    (8, 8):   (0.22070756, 6.65530337, 2.28968120),   # O-O   par32/33/34
+    (16, 8):  (-0.01163876, 7.15357690, 2.75878894),  # S-O   par23/24/25
 }
 # C-C triple-bond term, v_par_org(1) and (2) — the same values PM6 uses.
 _ORG_CC_PAR1, _ORG_CC_PAR2 = 9.278465, 5.983752
 
 
-def pm6_org_scale(zi: int, zj: int, r_ang: float, chi: float, alp: float) -> float:
-    """The PM6-ORG core-core scaling factor, dimensionless.
+@lru_cache(maxsize=1)
+def _org_pair_tables():
+    """PM6-ORG's pair parameters as symmetric arrays indexed by atomic number.
 
-    Mirrors `ccrep_PM6_ORG`. The base is PM6's, including the r**2 form for
-    C-H / N-H / O-H, and then a steric Gaussian is added per element pair.
-    Note that C-H, N-H and O-H *rebuild* the base rather than adding to it,
-    while every other pair adds — following the Fortran exactly.
+    Returns (chi, alpha, steric), of shapes (Z, Z), (Z, Z) and (Z, Z, 3). A
+    pair MOPAC has no parameters for has chi = 0.
     """
-    i, j = max(int(zi), int(zj)), min(int(zi), int(zj))
-    base = 1.0 + 2.0 * chi * math.exp(-alp * (r_ang + 0.0003 * r_ang ** 6))
-    if j == 1 and i in (6, 7, 8):
-        base = 1.0 + 2.0 * chi * math.exp(-alp * r_ang ** 2)
-    scale = base
-    if j == 6 and i == 6:
-        scale += _ORG_CC_PAR1 * math.exp(-_ORG_CC_PAR2 * r_ang)
-    steric = _ORG_STERIC.get((i, j))
-    if steric is not None:
-        a, b, c = steric
-        if r_ang - c > 0.0:
-            scale += _ORG_SUM * a * math.exp(-b * (r_ang - c) ** 2)
-        else:
-            scale += _ORG_SUM * a
-    return scale
-
-
-_PWCCT_ORG_CACHE: dict[tuple[int, int], tuple[float, float]] = {}
-_PWCCT_ORG_LOADED = False
+    path = os.path.join(os.path.dirname(__file__), "data", "PWCCT_PM6_ORG_MOPAC.csv")
+    rows = np.loadtxt(path, delimiter=",")
+    a, b = rows[:, 0].astype(int), rows[:, 1].astype(int)
+    size = max(a.max(), b.max()) + 1
+    chi, alp, steric = np.zeros((size, size)), np.zeros((size, size)), np.zeros((size, size, 3))
+    alp[a, b] = alp[b, a] = rows[:, 2]
+    chi[a, b] = chi[b, a] = rows[:, 3]
+    for (i, j), values in _ORG_STERIC.items():
+        steric[i, j] = steric[j, i] = values
+    return chi, alp, steric
 
 
 def get_pwcct_org(z1: int, z2: int):
-    """PM6-ORG's own alpb/xfac pair, from its bundled table.
+    """PM6-ORG's own (chi, alpha) of an element pair, zero if it has none.
 
     PM6-ORG carries its own pair parameters; using PM6's would be a different
     method wearing the same name.
     """
-    global _PWCCT_ORG_LOADED
-    if not _PWCCT_ORG_LOADED:
-        path = os.path.join(os.path.dirname(__file__), "data",
-                            "PWCCT_PM6_ORG_MOPAC.csv")
-        try:
-            with open(path) as handle:
-                for line in handle:
-                    parts = line.strip().split(",")
-                    if len(parts) >= 4:
-                        a, b = int(parts[0]), int(parts[1])
-                        alp, chi = float(parts[2]), float(parts[3])
-                        _PWCCT_ORG_CACHE[(a, b)] = (chi, alp)
-                        _PWCCT_ORG_CACHE[(b, a)] = (chi, alp)
-        except FileNotFoundError:
-            pass
-        _PWCCT_ORG_LOADED = True
-    return _PWCCT_ORG_CACHE.get((int(z1), int(z2)), (0.0, 0.0))
+    chi, alp, _ = _org_pair_tables()
+    if max(z1, z2) >= len(chi):
+        return 0.0, 0.0
+    return float(chi[z1, z2]), float(alp[z1, z2])
+
+
+def pm6_org_scale(zi, zj, r_ang, chi, alp):
+    """The PM6-ORG core-core scaling factor, dimensionless; broadcasts over pairs.
+
+    Mirrors `ccrep_PM6_ORG`. The base is PM6's, including the r**2 form for
+    C-H / N-H / O-H, and then a steric Gaussian is added per element pair.
+    A pair without parameters takes MOPAC's generic 10*exp(-2.18 r) instead.
+    """
+    hi, lo = np.maximum(zi, zj), np.minimum(zi, zj)
+    r = np.asarray(r_ang, dtype=np.float64)
+    is_xh = (lo == 1) & np.isin(hi, (6, 7, 8))
+    damp = np.exp(-np.asarray(alp) * np.where(is_xh, r ** 2, r + 0.0003 * r ** 6))
+    scale = 1.0 + 2.0 * np.asarray(chi) * damp
+    scale = scale + np.where((lo == 6) & (hi == 6),
+                             _ORG_CC_PAR1 * np.exp(-_ORG_CC_PAR2 * r), 0.0)
+    a, b, c = np.moveaxis(_org_pair_tables()[2][zi, zj], -1, 0)
+    scale = scale + _ORG_SUM * a * np.exp(-b * np.maximum(r - c, 0.0) ** 2)
+    return np.where(np.abs(chi) > 1e-5, scale, 1.0 + 10.0 * np.exp(-2.18 * r))
+
+
+def pm6_org_pair_repulsion_batch(zi, zj, coordI, coordJ, param_dict):
+    """PM6-ORG core-core repulsion of many pairs, eV.
+
+    The monopole term, feathered to a point charge at long range like PM7's,
+    times the scaling factor of `ccrep_PM6_ORG`, plus one Gaussian per atom and
+    the unpolarisable-core r^-12 term.
+
+    Args:
+        zi, zj: (P,) atomic numbers.
+        coordI, coordJ: (P, 3) coordinates in Angstrom.
+        param_dict: {Z: ElementParams} of PM6-ORG.
+    """
+    zi, zj = np.asarray(zi, dtype=np.int64), np.asarray(zj, dtype=np.int64)
+    r = np.linalg.norm(np.asarray(coordJ) - np.asarray(coordI), axis=-1)
+    table = np.zeros((max(zi.max(), zj.max()) + 1, 5))
+    for z in np.unique(np.concatenate([zi, zj])).tolist():
+        p = param_dict[z]
+        table[z] = p.n_valence, core_radius(p), p.gauss_K[0], p.gauss_L[0], p.gauss_M[0]
+    a, b = table[zi].T, table[zj].T
+    charge = a[0] * b[0]
+    keep, point = factors(r)
+    gam = keep * EV / np.sqrt((r * ANG_TO_BOHR) ** 2 + (a[1] + b[1]) ** 2) + point
+
+    chi, alp, _ = _org_pair_tables()
+    chi, alp = chi[zi, zj], alp[zi, zj]
+    energy = charge * gam * pm6_org_scale(zi, zj, r, chi, alp)
+
+    vdw = 0.0
+    for _, _, height, width, centre in (a, b):
+        ax = width * (r - centre) ** 2
+        vdw = vdw + np.where(ax < 25.0, height * np.exp(-ax), 0.0)
+    # For a pair without parameters MOPAC's loop over the Gaussians of the
+    # older methods also runs, so the term enters twice.
+    energy += charge / r * vdw * np.where(np.abs(chi) > 1e-5, 1.0, 2.0)
+
+    # 0.3333, not 1/3, is MOPAC's exponent.
+    ax = r / (zi ** 0.3333 + zj ** 0.3333)
+    return energy + np.where(ax < 3.0, np.minimum(1e-8 / ax ** 12, 1e5), 0.0)
 
 
 def pm6_org_pair_repulsion(zi, zj, pA, pB, coordI, coordJ) -> float:
-    """PM6-ORG core-core for one pair, eV.
+    """PM6-ORG core-core repulsion of one pair, eV."""
+    return float(pm6_org_pair_repulsion_batch(
+        [zi], [zj], np.asarray(coordI)[None], np.asarray(coordJ)[None], {zi: pA, zj: pB})[0])
 
-    Same assembly as :func:`pm6_pair_repulsion` — monopole term times a scaling
-    factor, plus the unpolarisable-core r^-12 term and the Gaussian VdW term —
-    but the scaling factor is `ccrep_PM6_ORG`'s and the chi/alpha come from
-    PM6-ORG's own pair table.
-    """
-    R_ang = float(np.linalg.norm(np.asarray(coordJ) - np.asarray(coordI)))
-    R_bohr = R_ang * ANG_TO_BOHR
-    ZA, ZB = float(pA.n_valence), float(pB.n_valence)
-    rho0A = 0.5 * EV / pA.gss if pA.gss > 0 else 0.0
-    rho0B = 0.5 * EV / pB.gss if pB.gss > 0 else 0.0
-    gam = EV / math.sqrt(R_bohr ** 2 + (rho0A + rho0B) ** 2)
 
-    chi, alp = get_pwcct_org(zi, zj)
-    scale = pm6_org_scale(zi, zj, R_ang, chi, alp)
-    enuclr = ZA * ZB * gam * scale
-
-    # VdW gaussians, index 1 only, as in ccrep's PM6 branch.
-    for p in (pA, pB):
-        ax = p.gauss_L[0] * (R_ang - p.gauss_M[0]) ** 2
-        if ax < 25.0:
-            enuclr += ZA * ZB / R_ang * p.gauss_K[0] * math.exp(-ax)
-    # unpolarisable core, Lennard-Jones "12" part
-    ax = R_ang / (float(zi) ** 0.3333 + float(zj) ** 0.3333)
-    if ax < 3.0:
-        enuclr += min(1e-8 / ax ** 12, 1e5)
-    return enuclr
+def pm6_org_nuclear_repulsion(atoms, coords, param_dict) -> float:
+    """PM6-ORG core-core repulsion of a molecule, eV."""
+    i, j = np.triu_indices(len(atoms), 1)
+    if i.size == 0:
+        return 0.0
+    z, x = np.asarray(atoms), np.asarray(coords, dtype=np.float64)
+    return float(pm6_org_pair_repulsion_batch(z[i], z[j], x[i], x[j], param_dict).sum())

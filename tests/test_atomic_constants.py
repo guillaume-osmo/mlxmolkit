@@ -20,6 +20,7 @@ import pytest
 from mlxmolkit.nddo.atomic_heats import EHEAT_MOPAC
 from mlxmolkit.nddo.methods import get_params
 from mlxmolkit.nddo.params import _compute_eisol
+from mlxmolkit.nddo.pm7 import _d_isolated_correction
 
 METHODS = ["RM1", "AM1", "PM3", "PM6", "PM6_D", "AM1_STAR", "RM1_STAR"]
 
@@ -41,10 +42,13 @@ def test_eisol_matches_the_calpar_formula(method):
 
         eisol = uss*ios + upp*iop + udd*iod
               + gss*gssc + gpp*gppc + gsp*gspc + gp2*gp2c + hsp*hspc
+
+    plus the d-shell part (mndod.F90 eiscor) for transition metals.
     """
     params = get_params(method)
-    wrong = {z: (p.eisol, _compute_eisol(p)) for z, p in params.items()
-             if abs(p.eisol - _compute_eisol(p)) > 1e-6}
+    expected = {z: _compute_eisol(p) + (_d_isolated_correction(p) if p.d_electrons else 0.0)
+                for z, p in params.items()}
+    wrong = {z: (p.eisol, expected[z]) for z, p in params.items() if abs(p.eisol - expected[z]) > 1e-6}
     assert not wrong, f"{method}: eisol differs from calpar for {wrong}"
 
 

@@ -19,7 +19,7 @@ from .scf import nddo_energy
 from .methods import get_params
 from .integrals import (compute_nuclear_repulsion, nuclear_repulsion_for_method,
                         pair_repulsion_for_method)
-from .integrals import PM6_CORE_CORE_METHODS
+from .integrals import PM6_CORE_CORE_METHODS, geometry_correction_model
 from .pwcct import normalize_method
 
 
@@ -44,7 +44,7 @@ def _pair_terms(params, coords, i, j, starts, P, n_basis, w=None):
     dH[sA:sA + nA, sB:sB + nB] += block
     dH[sB:sB + nB, sA:sA + nA] += block.T
 
-    if nA == 9 or nB == 9 or any(p.feather and p.rho_core and p.rho_core > 1e-5 for p in (pA, pB)):
+    if nA == 9 or nB == 9 or any(p.rho_core and p.rho_core > 1e-5 for p in (pA, pB)):
         # d pairs keep the 9x9 Wigner-D attraction and the d two-centre path.
         dH[sA:sA + nA, sA:sA + nA] += _pair_core_attraction(pA, pB, rA, rB)
         dH[sB:sB + nB, sB:sB + nB] += _pair_core_attraction(pB, pA, rB, rA)
@@ -112,7 +112,7 @@ def _pair_energy_many(params, coords, pairs, starts, P, n_basis, shift=None,
     sp, dd, sp_pos = [], [], []
     for k, (i, j) in enumerate(pairs):
         if (params[i].n_basis <= 4 and params[j].n_basis <= 4
-                and not any(p.feather and p.rho_core and p.rho_core > 1e-5 for p in (params[i], params[j]))):
+                and not any(p.rho_core and p.rho_core > 1e-5 for p in (params[i], params[j]))):
             sp.append((i, j))
             sp_pos.append(k)
         else:
@@ -359,6 +359,7 @@ def _gradient_body(atoms, coords, method, step, molecular_charge, scf_result,
     zi = np.asarray([atoms[i] for i, _ in all_pairs])
     zj = np.asarray([atoms[j] for _, j in all_pairs])
     _pm6_core_core = normalize_method(method) in PM6_CORE_CORE_METHODS
+    _pm6_org = normalize_method(method) == 'PM6_ORG'
     if _pm6_core_core:
         from .pwcct import pm6_pair_repulsion_batch
 
@@ -366,6 +367,9 @@ def _gradient_body(atoms, coords, method, step, molecular_charge, scf_result,
         if _pm6_core_core:
             return np.asarray(pm6_pair_repulsion_batch(
                 zi, zj, None, coords_i, coords_j, param_dict=PARAMS))
+        if _pm6_org:
+            from .pwcct import pm6_org_pair_repulsion_batch
+            return pm6_org_pair_repulsion_batch(zi, zj, coords_i, coords_j, PARAMS)
         # The two-element atom list matters: passing the full `atoms` with
         # indices 0 and 1 silently gives every pair the parameters of the
         # first two atoms, which leaves the gradient wrong for every method
@@ -407,9 +411,9 @@ def _gradient_body(atoms, coords, method, step, molecular_charge, scf_result,
         np.add.at(gradient[:, d], ib, deriv)
         np.add.at(gradient[:, d], ia, -deriv)
 
-    if normalize_method(method) == 'PM7':
-        from .pm7_corrections import correction_gradient
-        gradient += correction_gradient(atoms, coords, step=step)
+    model = geometry_correction_model(method)
+    if model is not None:
+        gradient += model.correction_gradient(atoms, coords, step=step)
     return result, gradient
 
 
@@ -431,8 +435,8 @@ def _energy_frozen_density(atoms, coords, P, PARAMS, method='RM1', molecular_cha
     E_nuc = nuclear_repulsion_for_method(atoms, coords, PARAMS, method)
 
     correction = 0.
-    if normalize_method(method) == 'PM7':
-        from .pm7_corrections import corrections
+    model = geometry_correction_model(method)
+    if model is not None:
         from .params import EV_TO_KCAL
-        correction = sum(corrections(atoms, coords).values()) / EV_TO_KCAL
+        correction = sum(model.corrections(atoms, coords).values()) / EV_TO_KCAL
     return E_elec + E_nuc + correction

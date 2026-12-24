@@ -207,7 +207,7 @@ def yh_e1b_contribution(
 
     from .pm7 import core_partner, transition_core
     from dataclasses import replace
-    pA = replace(pA, d_screening=True) if pA.feather and pA.d_electrons else pA
+    pA = replace(pA, d_screening=True) if pA.d_electrons else pA
     pB = core_partner(pB)
     R = float(np.linalg.norm(coordB - coordA))
     R_bohr = R * ANG_TO_BOHR
@@ -369,7 +369,7 @@ def yh_e1b_batch(pair_params, pair_coords) -> NDArray[np.float64]:
 
     from .pm7 import core_partner, transition_core
     from dataclasses import replace
-    pair_params = [(replace(a, d_screening=True) if a.feather and a.d_electrons else a, core_partner(b)) for a, b in pair_params]
+    pair_params = [(replace(a, d_screening=True) if a.d_electrons else a, core_partner(b)) for a, b in pair_params]
     rA = np.array([c[0] for c in pair_coords], dtype=np.float64)
     rB = np.array([c[1] for c in pair_coords], dtype=np.float64)
     delta = rB - rA
